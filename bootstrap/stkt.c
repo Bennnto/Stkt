@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -24,6 +25,13 @@ static inline __attribute__((unused)) char* stkt_arena_alloc_str(int64_t handle,
 static inline __attribute__((unused)) void stkt_arena_reset(int64_t handle) { __stkt_arena* a = (__stkt_arena*)(uintptr_t)handle; if (!a) return; __stkt_arena_chunk* c = a->current; while (c) { c->offset = 0; c = c->next; } }
 static inline __attribute__((unused)) void stkt_arena_destroy(int64_t handle) { __stkt_arena* a = (__stkt_arena*)(uintptr_t)handle; if (!a) return; __stkt_arena_chunk* c = a->current; while (c) { __stkt_arena_chunk* next = c->next; if (c->memory) free(c->memory); free(c); c = next; } free(a); }
 static inline __attribute__((unused)) char* stkt_format(const char* fmt, ...) { va_list args, args2; va_start(args, fmt); va_copy(args2, args); int len = vsnprintf(NULL, 0, fmt, args); va_end(args); if (len < 0) { va_end(args2); return ""; } char* b = (char*)malloc((size_t)len + 1); if (!b) { va_end(args2); return ""; } vsnprintf(b, (size_t)len + 1, fmt, args2); va_end(args2); return b; }
+static inline __attribute__((unused)) char* __stkt_s_str(const char* s) { return (char*)(s ? s : ""); }
+static inline __attribute__((unused)) char* __stkt_s_int(long long v) { return stkt_format("%lld", v); }
+static inline __attribute__((unused)) char* __stkt_s_uint(unsigned long long v) { return stkt_format("%llu", v); }
+static inline __attribute__((unused)) char* __stkt_s_dbl(double v) { return stkt_format("%f", v); }
+static inline __attribute__((unused)) char* __stkt_s_char(char v) { return stkt_format("%c", v); }
+static inline __attribute__((unused)) char* __stkt_s_bool(bool v) { return (char*)(v ? "true" : "false"); }
+#define STKT_STR(x) _Generic((x), char*: __stkt_s_str, const char*: __stkt_s_str, bool: __stkt_s_bool, char: __stkt_s_char, float: __stkt_s_dbl, double: __stkt_s_dbl, unsigned char: __stkt_s_uint, unsigned short: __stkt_s_uint, unsigned int: __stkt_s_uint, unsigned long: __stkt_s_uint, unsigned long long: __stkt_s_uint, default: __stkt_s_int)(x)
 static bool __attribute__((unused)) __stkt_has_error = false;
 static inline __attribute__((unused)) void __stkt_set_err() { __stkt_has_error = true; }
 static inline __attribute__((unused)) void __stkt_clear_err() { __stkt_has_error = false; }
@@ -71,6 +79,13 @@ static inline __attribute__((unused)) int32_t stkt_args_count() { return (int32_
 static inline __attribute__((unused)) stkt_slice_str stkt_get_args() { stkt_slice_str args; STKT_SLICE_INIT(args); for (int i = 0; i < __stkt_argc; i++) { STKT_SLICE_APPEND(args, __stkt_argv[i]); } return args; }
 static inline __attribute__((unused)) char* stkt_get_env(const char* key) { if (!key) return ""; char* v = getenv(key); return v ? v : (char*)""; }
 static inline __attribute__((unused)) int32_t stkt_system(const char* cmd) { if (!cmd) return -1; return system(cmd); }
+#if defined(__APPLE__)
+extern int _NSGetExecutablePath(char* buf, uint32_t* size);
+static inline __attribute__((unused)) char* __stkt_exe_path() { char buf[4096]; uint32_t size = sizeof(buf); return _NSGetExecutablePath(buf, &size) == 0 ? realpath(buf, NULL) : NULL; }
+#else
+static inline __attribute__((unused)) char* __stkt_exe_path() { return realpath("/proc/self/exe", NULL); }
+#endif
+static inline __attribute__((unused)) char* stkt_exe_dir() { char* path = __stkt_exe_path(); if (!path) return ""; char* slash = strrchr(path, '/'); if (slash) *slash = 0; return path; }
 
 static inline __attribute__((unused)) int64_t stkt_time_now_ms() { struct timeval tv; gettimeofday(&tv, NULL); return ((int64_t)tv.tv_sec * 1000) + (tv.tv_usec / 1000); }
 static inline __attribute__((unused)) int64_t stkt_time_now_us() { struct timeval tv; gettimeofday(&tv, NULL); return ((int64_t)tv.tv_sec * 1000000) + tv.tv_usec; }
@@ -439,7 +454,8 @@ char* gen_or(OrNode node);
 char* gen_headers();
 char* gen_runtime(RuntimeFeatures features);
 char* gen_aliased_proc(ProcNode node, char* alias);
-char* gen_program(char* procs, char* main_body);
+char* net_marker();
+char* gen_program(char* procs, char* main_body, char* net_runtime);
 
 bool file_exists(char* path);
 bool write_text(char* path, char* content);
@@ -450,9 +466,12 @@ int32_t file_size(char* path);
 int32_t arg_count();
 stkt_slice_str get_args();
 char* get_env(char* key);
+char* exe_dir();
 int32_t system_cmd(char* cmd);
 
 bool is_already_sync(stkt_slice_str synced, char* file);
+char* stdlib_path(char* file);
+char* read_module(char* path);
 char* clean_module_path(char* raw);
 char* find_var_type(char* src, char* name);
 SyncNode parse_sync(char* src, int32_t start);
@@ -481,6 +500,7 @@ BreakNode parse_break(char* src, int32_t start);
 ContinueNode parse_continue(char* src, int32_t start);
 ConstNode parse_const(char* src, int32_t start);
 ParseResult collect_until_semi(char* src, int32_t start);
+ParseResult parse_for_init(char* src, int32_t start);
 ParseResult collect_until_brace(char* src, int32_t start);
 FieldNode parse_field(char* src, int32_t start);
 TypeDeclNode parse_typedecl(char* src, int32_t start);
@@ -497,6 +517,7 @@ char* parse_program(char* src);
 
 char* get_runtime_headers() {
         char* out = "";
+        out = stkt_str_concat(out, "#define _GNU_SOURCE\n");
         out = stkt_str_concat(out, "#include <stdio.h>\n");
         out = stkt_str_concat(out, "#include <stdlib.h>\n");
         out = stkt_str_concat(out, "#include <stdint.h>\n");
@@ -528,6 +549,13 @@ char* get_runtime_core() {
         out = stkt_str_concat(out, "static inline __attribute__((unused)) void stkt_arena_reset(int64_t handle) { __stkt_arena* a = (__stkt_arena*)(uintptr_t)handle; if (!a) return; __stkt_arena_chunk* c = a->current; while (c) { c->offset = 0; c = c->next; } }\n");
         out = stkt_str_concat(out, "static inline __attribute__((unused)) void stkt_arena_destroy(int64_t handle) { __stkt_arena* a = (__stkt_arena*)(uintptr_t)handle; if (!a) return; __stkt_arena_chunk* c = a->current; while (c) { __stkt_arena_chunk* next = c->next; if (c->memory) free(c->memory); free(c); c = next; } free(a); }\n");
         out = stkt_str_concat(out, "static inline __attribute__((unused)) char* stkt_format(const char* fmt, ...) { va_list args, args2; va_start(args, fmt); va_copy(args2, args); int len = vsnprintf(NULL, 0, fmt, args); va_end(args); if (len < 0) { va_end(args2); return \"\"; } char* b = (char*)malloc((size_t)len + 1); if (!b) { va_end(args2); return \"\"; } vsnprintf(b, (size_t)len + 1, fmt, args2); va_end(args2); return b; }\n");
+        out = stkt_str_concat(out, "static inline __attribute__((unused)) char* __stkt_s_str(const char* s) { return (char*)(s ? s : \"\"); }\n");
+        out = stkt_str_concat(out, "static inline __attribute__((unused)) char* __stkt_s_int(long long v) { return stkt_format(\"%lld\", v); }\n");
+        out = stkt_str_concat(out, "static inline __attribute__((unused)) char* __stkt_s_uint(unsigned long long v) { return stkt_format(\"%llu\", v); }\n");
+        out = stkt_str_concat(out, "static inline __attribute__((unused)) char* __stkt_s_dbl(double v) { return stkt_format(\"%f\", v); }\n");
+        out = stkt_str_concat(out, "static inline __attribute__((unused)) char* __stkt_s_char(char v) { return stkt_format(\"%c\", v); }\n");
+        out = stkt_str_concat(out, "static inline __attribute__((unused)) char* __stkt_s_bool(bool v) { return (char*)(v ? \"true\" : \"false\"); }\n");
+        out = stkt_str_concat(out, "#define STKT_STR(x) _Generic((x), char*: __stkt_s_str, const char*: __stkt_s_str, bool: __stkt_s_bool, char: __stkt_s_char, float: __stkt_s_dbl, double: __stkt_s_dbl, unsigned char: __stkt_s_uint, unsigned short: __stkt_s_uint, unsigned int: __stkt_s_uint, unsigned long: __stkt_s_uint, unsigned long long: __stkt_s_uint, default: __stkt_s_int)(x)\n");
         return out;
 }
 
@@ -600,6 +628,13 @@ char* get_runtime_os() {
         out = stkt_str_concat(out, "static inline __attribute__((unused)) stkt_slice_str stkt_get_args() { stkt_slice_str args; STKT_SLICE_INIT(args); for (int i = 0; i < __stkt_argc; i++) { STKT_SLICE_APPEND(args, __stkt_argv[i]); } return args; }\n");
         out = stkt_str_concat(out, "static inline __attribute__((unused)) char* stkt_get_env(const char* key) { if (!key) return \"\"; char* v = getenv(key); return v ? v : (char*)\"\"; }\n");
         out = stkt_str_concat(out, "static inline __attribute__((unused)) int32_t stkt_system(const char* cmd) { if (!cmd) return -1; return system(cmd); }\n");
+        out = stkt_str_concat(out, "#if defined(__APPLE__)\n");
+        out = stkt_str_concat(out, "extern int _NSGetExecutablePath(char* buf, uint32_t* size);\n");
+        out = stkt_str_concat(out, "static inline __attribute__((unused)) char* __stkt_exe_path() { char buf[4096]; uint32_t size = sizeof(buf); return _NSGetExecutablePath(buf, &size) == 0 ? realpath(buf, NULL) : NULL; }\n");
+        out = stkt_str_concat(out, "#else\n");
+        out = stkt_str_concat(out, "static inline __attribute__((unused)) char* __stkt_exe_path() { return realpath(\"/proc/self/exe\", NULL); }\n");
+        out = stkt_str_concat(out, "#endif\n");
+        out = stkt_str_concat(out, "static inline __attribute__((unused)) char* stkt_exe_dir() { char* path = __stkt_exe_path(); if (!path) return \"\"; char* slash = strrchr(path, '/'); if (slash) *slash = 0; return path; }\n");
         return out;
 }
 
@@ -620,7 +655,7 @@ char* get_full_runtime() {
         char* r6 = get_runtime_hmap();
         char* r7 = get_runtime_os();
         char* r8 = get_runtime_time();
-        return stkt_format("%s%s%s%s%s%s%s%s", r1, r2, r3, r4, r5, r6, r7, r8);
+        return stkt_format("%s%s%s%s%s%s%s%s", STKT_STR(r1), STKT_STR(r2), STKT_STR(r3), STKT_STR(r4), STKT_STR(r5), STKT_STR(r6), STKT_STR(r7), STKT_STR(r8));
 }
 
 
@@ -679,7 +714,7 @@ TokenKind check_keyword(char* word) {
         if ((strcmp(word, "let") == 0)) {
         return TokenKind_TokLet;
     }
-        if ((strcmp(word, "fn") == 0)) {
+        if ((strcmp(word, "fn") == 0) || (strcmp(word, "proc") == 0) || (strcmp(word, "procedure") == 0)) {
         return TokenKind_TokProc;
     }
         if ((strcmp(word, "if") == 0)) {
@@ -706,7 +741,7 @@ TokenKind check_keyword(char* word) {
         if ((strcmp(word, "const") == 0)) {
         return TokenKind_TokConst;
     }
-        if ((strcmp(word, "onkey") == 0)) {
+        if ((strcmp(word, "onkey") == 0) || (strcmp(word, "scan") == 0)) {
         return TokenKind_TokOnkey;
     }
         if ((strcmp(word, "for") == 0)) {
@@ -757,7 +792,7 @@ TokenKind check_keyword(char* word) {
         if ((strcmp(word, "hmap") == 0)) {
         return TokenKind_TokHMap;
     }
-        if ((strcmp(word, "incl") == 0)) {
+        if ((strcmp(word, "incl") == 0) || (strcmp(word, "sync") == 0)) {
         return TokenKind_TokSync;
     }
         if ((strcmp(word, "export") == 0)) {
@@ -937,7 +972,7 @@ Token next_token(char* src, int32_t start) {
 char* to_c_type(char* stkt_t) {
         if (((int32_t)strlen(stkt_t)) >= 3 && stkt_t[0] == '[' && stkt_t[((int32_t)strlen(stkt_t)) - 1] == ']') {
         char* elem_t = stkt_str_slice(stkt_t, 1, (((int32_t)strlen(stkt_t)) - 1));
-        return stkt_format("stkt_slice_%s", elem_t);
+        return stkt_format("stkt_slice_%s", STKT_STR(elem_t));
     }
         if ((strcmp(stkt_t, "i8") == 0)) {
         return "int8_t";
@@ -987,7 +1022,7 @@ RuntimeFeatures detect_features(char* code) {
         bool f_error = stkt_str_contains(code, "__stkt_") || stkt_str_contains(code, "isok?") || stkt_str_contains(code, ".or(") || f_hmap;
         bool f_slices = stkt_str_contains(code, "stkt_slice_") || stkt_str_contains(code, "STKT_SLICE_") || stkt_str_contains(code, "append(") || stkt_str_contains(code, "pop(") || stkt_str_contains(code, "len(") || f_hmap || f_strings;
         bool f_io = stkt_str_contains(code, "stkt_file_") || stkt_str_contains(code, "file_exists") || stkt_str_contains(code, "read_text") || stkt_str_contains(code, "write_text") || stkt_str_contains(code, "append_text") || stkt_str_contains(code, "file_size");
-        bool f_os = stkt_str_contains(code, "stkt_args_") || stkt_str_contains(code, "stkt_get_args") || stkt_str_contains(code, "stkt_get_env") || stkt_str_contains(code, "arg_count") || stkt_str_contains(code, "get_args");
+        bool f_os = stkt_str_contains(code, "stkt_args_") || stkt_str_contains(code, "stkt_get_args") || stkt_str_contains(code, "stkt_get_env") || stkt_str_contains(code, "arg_count") || stkt_str_contains(code, "stkt_exe_dir") || stkt_str_contains(code, "exe_dir") || stkt_str_contains(code, "get_args");
         bool f_time = stkt_str_contains(code, "stkt_time_") || stkt_str_contains(code, "time_now") || stkt_str_contains(code, "time_sleep");
         return (RuntimeFeatures){f_slices, f_strings, f_hmap, f_io, f_os, f_error, f_time};
 }
@@ -997,19 +1032,22 @@ char* gen_let(LetNode node) {
         char* val = node.val;
         char* t = node.type_name;
         if (((int32_t)strlen(val)) >= 9 && val[0] == '_' && val[1] == '_' && val[2] == 'l' && val[3] == 'a' && val[4] == 'm' && val[5] == 'b' && val[6] == 'd' && val[7] == 'a' && val[8] == '_') {
-        return stkt_format("    __auto_type %s = %s;", id, val);
+        return stkt_format("    __auto_type %s = %s;", STKT_STR(id), STKT_STR(val));
     }
         if (((int32_t)strlen(t)) >= 4 && t[0] == 's' && t[1] == 't' && t[2] == 'r' && t[3] == '[') {
-        return stkt_format("    char %s[] = %s;", id, val);
+        return stkt_format("    char %s[] = %s;", STKT_STR(id), STKT_STR(val));
     }
         char* c_t = to_c_type(t);
-        return stkt_format("    %s %s = %s;", c_t, id, val);
+        if (((int32_t)strlen(val)) == 0) {
+        return stkt_format("    %s %s;", STKT_STR(c_t), STKT_STR(id));
+    }
+        return stkt_format("    %s %s = %s;", STKT_STR(c_t), STKT_STR(id), STKT_STR(val));
 }
 
 char* gen_assign(AssignNode node) {
         char* id = node.name;
         char* val = node.val;
-        return stkt_format("    %s = %s;", id, val);
+        return stkt_format("    %s = %s;", STKT_STR(id), STKT_STR(val));
 }
 
 char* gen_if(IfNode node) {
@@ -1017,63 +1055,66 @@ char* gen_if(IfNode node) {
         char* b = node.body;
         if (((int32_t)strlen(node.else_body)) > 0) {
         char* eb = node.else_body;
-        return stkt_format("    if (%s) {\n%s    } else {\n%s    }", cond, b, eb);
+        return stkt_format("    if (%s) {\n%s    } else {\n%s    }", STKT_STR(cond), STKT_STR(b), STKT_STR(eb));
     }
-        return stkt_format("    if (%s) {\n%s    }", cond, b);
+        return stkt_format("    if (%s) {\n%s    }", STKT_STR(cond), STKT_STR(b));
 }
 
 char* gen_while(WhileNode node) {
         char* cond = node.cond;
         char* b = node.body;
-        return stkt_format("    while (%s) {\n%s    }", cond, b);
+        return stkt_format("    while (%s) {\n%s    }", STKT_STR(cond), STKT_STR(b));
 }
 
 char* gen_print(PrintNode node) {
         char* val = node.val;
         char* t = node.type_name;
+        if (((int32_t)strlen(val)) >= 12 && (strcmp(stkt_str_slice(val, 0, 12), "stkt_format(") == 0)) {
+        return stkt_format("    printf(\"%%s\\n\", %s);", STKT_STR(val));
+    }
         if ((strcmp(t, "bool") == 0)) {
-        return stkt_format("    printf(\"%%s\\n\", (%s) ? \"true\" : \"false\");", val);
+        return stkt_format("    printf(\"%%s\\n\", (%s) ? \"true\" : \"false\");", STKT_STR(val));
     }
         if ((strcmp(t, "f32") == 0) || (strcmp(t, "f64") == 0) || (strcmp(t, "float") == 0)) {
-        return stkt_format("    printf(\"%%f\\n\", %s);", val);
+        return stkt_format("    printf(\"%%f\\n\", %s);", STKT_STR(val));
     }
         if ((strcmp(t, "str") == 0)) {
-        return stkt_format("    printf(\"%%s\\n\", %s);", val);
+        return stkt_format("    printf(\"%%s\\n\", %s);", STKT_STR(val));
     }
         if ((strcmp(t, "char") == 0)) {
-        return stkt_format("    printf(\"%%c\\n\", %s);", val);
+        return stkt_format("    printf(\"%%c\\n\", %s);", STKT_STR(val));
     }
         if (((int32_t)strlen(val)) >= 2 && (strcmp(stkt_str_slice(val, 0, 1), "\"") == 0)) {
-        return stkt_format("    printf(\"%%s\\n\", %s);", val);
+        return stkt_format("    printf(\"%%s\\n\", %s);", STKT_STR(val));
     }
         if (((int32_t)strlen(val)) >= 3 && (strcmp(stkt_str_slice(val, 0, 1), "'") == 0)) {
-        return stkt_format("    printf(\"%%c\\n\", %s);", val);
+        return stkt_format("    printf(\"%%c\\n\", %s);", STKT_STR(val));
     }
         if ((strcmp(val, "true") == 0) || (strcmp(val, "false") == 0)) {
-        return stkt_format("    printf(\"%%s\\n\", (%s) ? \"true\" : \"false\");", val);
+        return stkt_format("    printf(\"%%s\\n\", (%s) ? \"true\" : \"false\");", STKT_STR(val));
     }
         if (((int32_t)strlen(val)) >= 2 && (strcmp(stkt_str_slice(val, 0, 2), "(!") == 0)) {
-        return stkt_format("    printf(\"%%s\\n\", (%s) ? \"true\" : \"false\");", val);
+        return stkt_format("    printf(\"%%s\\n\", (%s) ? \"true\" : \"false\");", STKT_STR(val));
     }
         if (((int32_t)strlen(val)) >= 2 && (strcmp(stkt_str_slice(val, 0, 2), "(-") == 0)) {
-        return stkt_format("    printf(\"%%d\\n\", %s);", val);
+        return stkt_format("    printf(\"%%d\\n\", %s);", STKT_STR(val));
     }
         if (((int32_t)strlen(val)) > 0 && val[0] >= '0' && val[0] <= '9' && stkt_str_contains(val, ".")) {
-        return stkt_format("    printf(\"%%f\\n\", %s);", val);
+        return stkt_format("    printf(\"%%f\\n\", %s);", STKT_STR(val));
     }
-        return stkt_format("    printf(\"%%d\\n\", %s);", val);
+        return stkt_format("    printf(\"%%s\\n\", STKT_STR(%s));", STKT_STR(val));
 }
 
 char* gen_return(ReturnNode node) {
         if (((int32_t)strlen(node.val)) > 0) {
-        return stkt_format("    return %s;", node.val);
+        return stkt_format("    return %s;", STKT_STR(node.val));
     }
         return "    return;";
 }
 
 char* gen_proc(ProcNode node) {
         char* c_ret = to_c_type(node.ret_type);
-        return stkt_format("%s %s(%s) {\n%s}\n", c_ret, node.name, node.params, node.body);
+        return stkt_format("%s %s(%s) {\n%s}\n", STKT_STR(c_ret), STKT_STR(node.name), STKT_STR(node.params), STKT_STR(node.body));
 }
 
 char* gen_break(BreakNode node) {
@@ -1089,13 +1130,13 @@ char* gen_const(ConstNode node) {
         char* type_name = node.type_name;
         char* c_type = to_c_type(type_name);
         char* val = node.val;
-        return stkt_format("    const %s %s = %s;", c_type, name, val);
+        return stkt_format("    const %s %s = %s;", STKT_STR(c_type), STKT_STR(name), STKT_STR(val));
 }
 
 char* gen_call(CallNode node) {
         char* name = node.name;
         char* args = node.args;
-        return stkt_format("    %s(%s);", name, args);
+        return stkt_format("    %s(%s);", STKT_STR(name), STKT_STR(args));
 }
 
 char* gen_array_decl(ArrayDeclNode node) {
@@ -1105,36 +1146,36 @@ char* gen_array_decl(ArrayDeclNode node) {
         char* c_type = to_c_type(type_str);
         char* elements = node.element;
         if (((int32_t)strlen(elements)) > 0) {
-        return stkt_format("    %s %s[%s] = %s;", c_type, name, size, elements);
+        return stkt_format("    %s %s[%s] = %s;", STKT_STR(c_type), STKT_STR(name), STKT_STR(size), STKT_STR(elements));
     }
-        return stkt_format("    %s %s[%s];", c_type, name, size);
+        return stkt_format("    %s %s[%s];", STKT_STR(c_type), STKT_STR(name), STKT_STR(size));
 }
 
 char* gen_index_assign(IndexAssignNode node) {
         char* name = node.name;
         char* index = node.index;
         char* val = node.val;
-        return stkt_format("    %s[%s] = %s;", name, index, val);
+        return stkt_format("    %s[%s] = %s;", STKT_STR(name), STKT_STR(index), STKT_STR(val));
 }
 
 char* gen_index_access(IndexAccessNode node) {
         char* name = node.name;
         char* index = node.index;
-        return stkt_format("%s[%s]", name, index);
+        return stkt_format("%s[%s]", STKT_STR(name), STKT_STR(index));
 }
 
 char* gen_cast(CastNode node) {
         char* c_type = to_c_type(node.target_type);
-        return stkt_format("((%s)(%s))", c_type, node.val);
+        return stkt_format("((%s)(%s))", STKT_STR(c_type), STKT_STR(node.val));
 }
 
 char* gen_interpolate(InterpolatedStrNode node) {
         char* fmt = node.fmt_str;
         char* args = node.arg_str;
         if (((int32_t)strlen(args)) > 0) {
-        return stkt_format("stkt_format(%s, %s)", fmt, args);
+        return stkt_format("stkt_format(%s, %s)", STKT_STR(fmt), STKT_STR(args));
     }
-        return stkt_format("stkt_format(%s)", fmt);
+        return stkt_format("stkt_format(%s)", STKT_STR(fmt));
 }
 
 char* gen_for(ForNode node) {
@@ -1142,14 +1183,14 @@ char* gen_for(ForNode node) {
         char* cond = node.cond;
         char* iter = node.iter;
         char* b = node.body;
-        return stkt_format("    for (%s; %s; %s) {\n%s    }", init, cond, iter, b);
+        return stkt_format("    for (%s; %s; %s) {\n%s    }", STKT_STR(init), STKT_STR(cond), STKT_STR(iter), STKT_STR(b));
 }
 
 char* gen_loop(LoopNode node) {
         char* times = node.times;
         char* s = node.step_val;
         char* b = node.body;
-        return stkt_format("    for (int32_t i = 0; i < %s; i = i + %s) {\n%s    }", times, s, b);
+        return stkt_format("    for (int32_t i = 0; i < %s; i = i + %s) {\n%s    }", STKT_STR(times), STKT_STR(s), STKT_STR(b));
 }
 
 char* gen_for_in(ForinNode node) {
@@ -1157,22 +1198,22 @@ char* gen_for_in(ForinNode node) {
         char* collection = node.collection;
         char* b = node.body;
         if (stkt_str_contains(collection, "keys")) {
-        return stkt_format("    stkt_slice_str __iter_keys = %s;\n    for (int32_t __idx = 0; __idx < STKT_SLICE_LEN(__iter_keys); __idx++) {\n        char* %s = __iter_keys.buf->data[__idx];\n%s    }", collection, ident, b);
+        return stkt_format("    stkt_slice_str __iter_keys = %s;\n    for (int32_t __idx = 0; __idx < STKT_SLICE_LEN(__iter_keys); __idx++) {\n        char* %s = __iter_keys.buf->data[__idx];\n%s    }", STKT_STR(collection), STKT_STR(ident), STKT_STR(b));
     }
-        return stkt_format("    for (int32_t i = 0; i < len(%s); i = i + 1) {\n        __auto_type %s = %s[i];\n%s    }", collection, ident, collection, b);
+        return stkt_format("    for (int32_t i = 0; i < len(%s); i = i + 1) {\n        __auto_type %s = %s[i];\n%s    }", STKT_STR(collection), STKT_STR(ident), STKT_STR(collection), STKT_STR(b));
 }
 
 char* gen_ternary(TernaryNode node) {
         char* cond = node.cond;
         char* true_str = node.true_block;
         char* false_str = node.false_block;
-        return stkt_format("((%s) ? (%s) : (%s))", cond, true_str, false_str);
+        return stkt_format("((%s) ? (%s) : (%s))", STKT_STR(cond), STKT_STR(true_str), STKT_STR(false_str));
 }
 
 char* gen_unary(UnaryNode node) {
         char* operand = node.operand;
         char* ops = node.ops;
-        return stkt_format("(%s%s)", ops, operand);
+        return stkt_format("(%s%s)", STKT_STR(ops), STKT_STR(operand));
 }
 
 char* gen_lambda(LambdaNode node) {
@@ -1180,28 +1221,28 @@ char* gen_lambda(LambdaNode node) {
         char* return_type = to_c_type(node.ret_type);
         char* params_str = node.params;
         char* b = node.body;
-        return stkt_format("static %s __lambda_%s(%s) {\n%s}\n", return_type, id, params_str, b);
+        return stkt_format("static %s __lambda_%s(%s) {\n%s}\n", STKT_STR(return_type), STKT_STR(id), STKT_STR(params_str), STKT_STR(b));
 }
 
 char* gen_case(CaseNode node) {
         char* b = node.body;
-        if (node.is_default) {
-        return stkt_format("        default: {\n%s            break;\n        }\n", b);
+        if (node.is_default || (strcmp(node.target, "_") == 0)) {
+        return stkt_format("        default: {\n%s            break;\n        }\n", STKT_STR(b));
     }
         char* t = node.target;
-        return stkt_format("        case %s: {\n%s            break;\n        }\n", t, b);
+        return stkt_format("        case %s: {\n%s            break;\n        }\n", STKT_STR(t), STKT_STR(b));
 }
 
 char* gen_match(MatchNode node) {
         char* cond = node.cond;
         char* cases_code = node.cases_code;
-        return stkt_format("    switch (%s) {\n%s    }", cond, cases_code);
+        return stkt_format("    switch (%s) {\n%s    }", STKT_STR(cond), STKT_STR(cases_code));
 }
 
 char* gen_field(FieldNode node) {
         char* type_str = node.type_name;
         char* ident = node.ident;
-        return stkt_format("       %s %s;", type_str, ident);
+        return stkt_format("       %s %s;", STKT_STR(type_str), STKT_STR(ident));
 }
 
 bool is_struct_name(char* src, char* name) {
@@ -1214,7 +1255,7 @@ bool is_struct_name(char* src, char* name) {
         if (((int32_t)strlen(name)) > 0 && name[0] >= 'A' && name[0] <= 'Z') {
         return true;
     }
-        char* query = stkt_format("type %s", name);
+        char* query = stkt_format("type %s", STKT_STR(name));
         return stkt_str_contains(src, query);
 }
 
@@ -1222,7 +1263,7 @@ bool is_enum_name(char* src, char* name) {
         if ((strcmp(name, "TokenKind") == 0)) {
         return true;
     }
-        char* query = stkt_format("enum %s", name);
+        char* query = stkt_format("enum %s", STKT_STR(name));
         if (stkt_str_contains(src, query)) {
         return true;
     }
@@ -1233,16 +1274,16 @@ bool is_enum_name(char* src, char* name) {
 }
 
 bool is_module_name(char* src, char* name) {
-        if ((strcmp(name, "math") == 0) || (strcmp(name, "io") == 0) || (strcmp(name, "time") == 0) || (strcmp(name, "os") == 0) || (strcmp(name, "json") == 0) || (strcmp(name, "string") == 0) || (strcmp(name, "collections") == 0) || (strcmp(name, "algo") == 0) || (strcmp(name, "set") == 0)) {
+        if ((strcmp(name, "math") == 0) || (strcmp(name, "io") == 0) || (strcmp(name, "time") == 0) || (strcmp(name, "os") == 0) || (strcmp(name, "json") == 0) || (strcmp(name, "string") == 0) || (strcmp(name, "collections") == 0) || (strcmp(name, "algo") == 0) || (strcmp(name, "set") == 0) || (strcmp(name, "http") == 0) || (strcmp(name, "ws") == 0)) {
         return true;
     }
-        char* query1 = stkt_format("incl \"%s\"", name);
-        char* query2 = stkt_format("incl \"%s.stkt\"", name);
-        char* query1_old = stkt_format("sync \"%s\"", name);
-        char* query2_old = stkt_format("sync \"%s.stkt\"", name);
-        char* query3 = stkt_format(" as %s ", name);
-        char* query4 = stkt_format(" as %s\n", name);
-        char* query5 = stkt_format("/%s.stkt\"", name);
+        char* query1 = stkt_format("incl \"%s\"", STKT_STR(name));
+        char* query2 = stkt_format("incl \"%s.stkt\"", STKT_STR(name));
+        char* query1_old = stkt_format("sync \"%s\"", STKT_STR(name));
+        char* query2_old = stkt_format("sync \"%s.stkt\"", STKT_STR(name));
+        char* query3 = stkt_format(" as %s ", STKT_STR(name));
+        char* query4 = stkt_format(" as %s\n", STKT_STR(name));
+        char* query5 = stkt_format("/%s.stkt\"", STKT_STR(name));
         if (stkt_str_contains(src, query1) || stkt_str_contains(src, query2) || stkt_str_contains(src, query1_old) || stkt_str_contains(src, query2_old) || stkt_str_contains(src, query3) || stkt_str_contains(src, query4) || stkt_str_contains(src, query5)) {
         return true;
     }
@@ -1253,27 +1294,27 @@ char* gen_typeaccess(char* src, TypeAccessNode node) {
         char* target = node.target;
         char* member = node.fields;
         if (is_enum_name(src, target) || is_module_name(src, target)) {
-        return stkt_format("%s_%s", target, member);
+        return stkt_format("%s_%s", STKT_STR(target), STKT_STR(member));
     }
-        return stkt_format("%s.%s", target, member);
+        return stkt_format("%s.%s", STKT_STR(target), STKT_STR(member));
 }
 
 char* gen_enum(EnumNode node) {
         char* ident = node.ident;
         char* variants = node.variants;
-        return stkt_format("typedef enum {\n%s} %s;\n", variants, ident);
+        return stkt_format("typedef enum {\n%s} %s;\n", STKT_STR(variants), STKT_STR(ident));
 }
 
 char* gen_enumaccess(EnumAccessNode node) {
         char* ident = node.ident;
         char* variant = node.variant;
-        return stkt_format("%s_%s", ident, variant);
+        return stkt_format("%s_%s", STKT_STR(ident), STKT_STR(variant));
 }
 
 char* gen_typedecl(TypeDeclNode node) {
         char* ident = node.ident;
         char* fields = node.fields;
-        return stkt_format("typedef struct {\n%s} %s;", fields, ident);
+        return stkt_format("typedef struct {\n%s} %s;", STKT_STR(fields), STKT_STR(ident));
 }
 
 char* gen_scan(ScanNode node) {
@@ -1299,24 +1340,24 @@ char* gen_scan(ScanNode node) {
 }
 
 bool is_slice_var(char* src, char* name) {
-        char* q1 = stkt_format("let %s: [", name);
-        char* q2 = stkt_format("let %s : [", name);
-        char* q3 = stkt_format("(%s: [", name);
-        char* q4 = stkt_format(" %s: [", name);
-        char* q5 = stkt_format(", %s: [", name);
+        char* q1 = stkt_format("let %s: [", STKT_STR(name));
+        char* q2 = stkt_format("let %s : [", STKT_STR(name));
+        char* q3 = stkt_format("(%s: [", STKT_STR(name));
+        char* q4 = stkt_format(" %s: [", STKT_STR(name));
+        char* q5 = stkt_format(", %s: [", STKT_STR(name));
         return stkt_str_contains(src, q1) || stkt_str_contains(src, q2) || stkt_str_contains(src, q3) || stkt_str_contains(src, q4) || stkt_str_contains(src, q5);
 }
 
 bool is_hmap_var(char* src, char* name) {
-        char* q1 = stkt_format("let %s: hmap", name);
-        char* q2 = stkt_format("%s: hmap", name);
+        char* q1 = stkt_format("let %s: hmap", STKT_STR(name));
+        char* q2 = stkt_format("%s: hmap", STKT_STR(name));
         return stkt_str_contains(src, q1) || stkt_str_contains(src, q2);
 }
 
 bool is_hmap_str_str(char* src, char* name) {
-        char* q1 = stkt_format("let %s: hmap[str: str]", name);
-        char* q2 = stkt_format("let %s: hmap[str, str]", name);
-        char* q3 = stkt_format("%s: hmap[str: str]", name);
+        char* q1 = stkt_format("let %s: hmap[str: str]", STKT_STR(name));
+        char* q2 = stkt_format("let %s: hmap[str, str]", STKT_STR(name));
+        char* q3 = stkt_format("%s: hmap[str: str]", STKT_STR(name));
         return stkt_str_contains(src, q1) || stkt_str_contains(src, q2) || stkt_str_contains(src, q3);
 }
 
@@ -1344,7 +1385,7 @@ char* gen_slice_decl(SliceDeclNode node) {
         char* elem_t = node.elem_type;
         char* sl_type = to_slice_c_type(elem_t);
         char* elems = node.elements;
-        char* out = stkt_format("    %s %s;\n    STKT_SLICE_INIT(%s);\n", sl_type, name, name);
+        char* out = stkt_format("    %s %s;\n    STKT_SLICE_INIT(%s);\n", STKT_STR(sl_type), STKT_STR(name), STKT_STR(name));
         int32_t n = ((int32_t)strlen(elems));
         if (n == 0) {
         return out;
@@ -1363,7 +1404,7 @@ char* gen_slice_decl(SliceDeclNode node) {
     }
         char* e_val = stkt_str_slice(elems, e_start, p);
         if (((int32_t)strlen(e_val)) > 0) {
-        out = stkt_format("%s    STKT_SLICE_APPEND(%s, %s);\n", out, name, e_val);
+        out = stkt_format("%s    STKT_SLICE_APPEND(%s, %s);\n", STKT_STR(out), STKT_STR(name), STKT_STR(e_val));
     }
     }
         return out;
@@ -1372,7 +1413,7 @@ char* gen_slice_decl(SliceDeclNode node) {
 char* gen_append(AppendNode node) {
         char* arr = node.arr;
         char* val = node.val;
-        return stkt_format("    STKT_SLICE_APPEND(%s, %s);", arr, val);
+        return stkt_format("    STKT_SLICE_APPEND(%s, %s);", STKT_STR(arr), STKT_STR(val));
 }
 
 char* gen_index_assign_slice(char* src, IndexAssignNode node) {
@@ -1380,9 +1421,9 @@ char* gen_index_assign_slice(char* src, IndexAssignNode node) {
         char* index = node.index;
         char* val = node.val;
         if (is_slice_var(src, name)) {
-        return stkt_format("    %s.buf->data[%s] = %s;", name, index, val);
+        return stkt_format("    %s.buf->data[%s] = %s;", STKT_STR(name), STKT_STR(index), STKT_STR(val));
     }
-        return stkt_format("    %s[%s] = %s;", name, index, val);
+        return stkt_format("    %s[%s] = %s;", STKT_STR(name), STKT_STR(index), STKT_STR(val));
 }
 
 char* gen_isok(IsOkNode node) {
@@ -1392,7 +1433,7 @@ char* gen_isok(IsOkNode node) {
         if (((int32_t)strlen(node.type_name)) > 0) {
         c_t = to_c_type(node.type_name);
     }
-        return stkt_format("({ %s __v = %s; if (__stkt_has_error) { fprintf(stderr, \"[Error]: %%s\\n\", %s); exit(1); } __v; })", c_t, expr_val, msg_val);
+        return stkt_format("({ %s __v = %s; if (__stkt_has_error) { fprintf(stderr, \"[Error]: %%s\\n\", %s); exit(1); } __v; })", STKT_STR(c_t), STKT_STR(expr_val), STKT_STR(msg_val));
 }
 
 char* gen_or(OrNode node) {
@@ -1402,7 +1443,7 @@ char* gen_or(OrNode node) {
         if (((int32_t)strlen(node.type_name)) > 0) {
         c_t = to_c_type(node.type_name);
     }
-        return stkt_format("({ %s __v = %s; if (__stkt_has_error) { __stkt_clear_err(); __v = %s; } __v; })", c_t, expr_val, fallback_val);
+        return stkt_format("({ %s __v = %s; if (__stkt_has_error) { __stkt_clear_err(); __v = %s; } __v; })", STKT_STR(c_t), STKT_STR(expr_val), STKT_STR(fallback_val));
 }
 
 char* gen_headers() {
@@ -1413,31 +1454,31 @@ char* gen_runtime(RuntimeFeatures features) {
         char* rt = get_runtime_core();
         if (features.needs_error) {
         char* code_error = get_runtime_error();
-        rt = stkt_format("%s%s\n", rt, code_error);
+        rt = stkt_format("%s%s\n", STKT_STR(rt), STKT_STR(code_error));
     }
         if (features.needs_slices) {
         char* code_slices = get_runtime_slices();
-        rt = stkt_format("%s%s\n", rt, code_slices);
+        rt = stkt_format("%s%s\n", STKT_STR(rt), STKT_STR(code_slices));
     }
         if (features.needs_strings) {
         char* code_strings = get_runtime_strings();
-        rt = stkt_format("%s%s\n", rt, code_strings);
+        rt = stkt_format("%s%s\n", STKT_STR(rt), STKT_STR(code_strings));
     }
         if (features.needs_hmap) {
         char* code_hmap = get_runtime_hmap();
-        rt = stkt_format("%s%s\n", rt, code_hmap);
+        rt = stkt_format("%s%s\n", STKT_STR(rt), STKT_STR(code_hmap));
     }
         if (features.needs_io) {
         char* code_io = get_runtime_io();
-        rt = stkt_format("%s%s\n", rt, code_io);
+        rt = stkt_format("%s%s\n", STKT_STR(rt), STKT_STR(code_io));
     }
         if (features.needs_os) {
         char* code_os = get_runtime_os();
-        rt = stkt_format("%s%s\n", rt, code_os);
+        rt = stkt_format("%s%s\n", STKT_STR(rt), STKT_STR(code_os));
     }
         if (features.needs_time) {
         char* code_time = get_runtime_time();
-        rt = stkt_format("%s%s\n", rt, code_time);
+        rt = stkt_format("%s%s\n", STKT_STR(rt), STKT_STR(code_time));
     }
         return rt;
 }
@@ -1446,18 +1487,27 @@ char* gen_aliased_proc(ProcNode node, char* alias) {
         char* c_ret = to_c_type(node.ret_type);
         char* final_name = node.name;
         if (((int32_t)strlen(alias)) > 0) {
-        final_name = stkt_format("%s_%s", alias, node.name);
+        final_name = stkt_format("%s_%s", STKT_STR(alias), STKT_STR(node.name));
     }
-        return stkt_format("%s %s(%s) {\n%s}\n", c_ret, final_name, node.params, node.body);
+        return stkt_format("%s %s(%s) {\n%s}\n", STKT_STR(c_ret), STKT_STR(final_name), STKT_STR(node.params), STKT_STR(node.body));
 }
 
-char* gen_program(char* procs, char* main_body) {
+char* net_marker() {
+        return "/* stkt: link with -lcurl */\n";
+}
+
+char* gen_program(char* procs, char* main_body, char* net_runtime) {
         char* header = gen_headers();
-        char* full_src = stkt_format("%s\n%s", procs, main_body);
+        char* full_src = stkt_format("%s\n%s", STKT_STR(procs), STKT_STR(main_body));
+        if (((int32_t)strlen(net_runtime)) > 0) {
+        full_src = stkt_format("%s\n%s", STKT_STR(full_src), STKT_STR(net_runtime));
+        char* marker = net_marker();
+        header = stkt_format("%s%s", STKT_STR(marker), STKT_STR(header));
+    }
         RuntimeFeatures features = detect_features(full_src);
         char* runtime = gen_runtime(features);
         char* main_wrapper = stkt_str_concat(stkt_str_concat("int main(int argc, char** argv) {\n    __stkt_argc = argc;\n    __stkt_argv = argv;\n", main_body), "    return 0;\n}\n");
-        char* full = stkt_str_concat(stkt_str_concat(stkt_str_concat(header, runtime), procs), main_wrapper);
+        char* full = stkt_str_concat(stkt_str_concat(stkt_str_concat(stkt_str_concat(header, runtime), net_runtime), procs), main_wrapper);
         return full;
 }
 
@@ -1499,6 +1549,10 @@ char* get_env(char* key) {
         return stkt_get_env(key);
 }
 
+char* exe_dir() {
+        return stkt_exe_dir();
+}
+
 int32_t system_cmd(char* cmd) {
         return stkt_system(cmd);
 }
@@ -1516,6 +1570,27 @@ bool is_already_sync(stkt_slice_str synced, char* file) {
         return false;
 }
 
+char* stdlib_path(char* file) {
+        char* local = stkt_str_concat("src/stdlib/", file);
+        if (file_exists(local)) {
+        return local;
+    }
+        char* dir = exe_dir();
+        char* repo = stkt_str_concat(stkt_str_concat(dir, "/../src/stdlib/"), file);
+        if (file_exists(repo)) {
+        return repo;
+    }
+        return stkt_str_concat(stkt_str_concat(dir, "/../share/stkt/stdlib/"), file);
+}
+
+char* read_module(char* path) {
+        if ((!file_exists(path))) {
+        printf("%s\n", stkt_format("Stkt error: module not found: %s", STKT_STR(path)));
+        stkt_exit(1);
+    }
+        return read_text(path);
+}
+
 char* clean_module_path(char* raw) {
         char* s = raw;
         if (((int32_t)strlen(s)) >= 2 && s[0] == '"') {
@@ -1523,10 +1598,10 @@ char* clean_module_path(char* raw) {
         s = stkt_str_slice(s, 1, last_idx);
     }
         if ((!stkt_str_contains(s, ".stkt"))) {
-        if ((strcmp(s, "string") == 0) || (strcmp(s, "collections") == 0) || (strcmp(s, "algo") == 0) || (strcmp(s, "set") == 0) || (strcmp(s, "time") == 0) || (strcmp(s, "json") == 0) || (strcmp(s, "queue") == 0) || (strcmp(s, "stackt") == 0) || (strcmp(s, "io") == 0) || (strcmp(s, "os") == 0) || (strcmp(s, "math") == 0) || (strcmp(s, "memory") == 0) || (strcmp(s, "arena") == 0)) {
-        return stkt_format("src/stdlib/%s.stkt", s);
+        if ((strcmp(s, "string") == 0) || (strcmp(s, "collections") == 0) || (strcmp(s, "algo") == 0) || (strcmp(s, "set") == 0) || (strcmp(s, "time") == 0) || (strcmp(s, "json") == 0) || (strcmp(s, "queue") == 0) || (strcmp(s, "stackt") == 0) || (strcmp(s, "io") == 0) || (strcmp(s, "os") == 0) || (strcmp(s, "math") == 0) || (strcmp(s, "memory") == 0) || (strcmp(s, "arena") == 0) || (strcmp(s, "http") == 0) || (strcmp(s, "ws") == 0)) {
+        return stdlib_path(stkt_str_concat(s, ".stkt"));
     }
-        return stkt_format("%s.stkt", s);
+        return stkt_format("%s.stkt", STKT_STR(s));
     }
         return s;
 }
@@ -1568,11 +1643,11 @@ char* find_var_type(char* src, char* name) {
     }
         if (dot_pos >= 0 && dot_pos + 1 < vn) {
         char* field_name = stkt_str_slice(name, dot_pos + 1, vn);
-        char* f_query = stkt_format("%s:", field_name);
+        char* f_query = stkt_format("%s:", STKT_STR(field_name));
         int32_t f_qlen = ((int32_t)strlen(f_query));
         int32_t fi = 0;
         while (fi <= n - f_qlen) {
-        if ((strcmp(stkt_str_slice(src, fi, fi + f_qlen), f_query) == 0)) {
+        if (src[fi] == f_query[0] && (strcmp(stkt_str_slice(src, fi, fi + f_qlen), f_query) == 0)) {
         int32_t f_start = fi + f_qlen;
         while (f_start < n && (src[f_start] == ' ' || src[f_start] == '\t')) {
         f_start = f_start + 1;
@@ -1592,11 +1667,11 @@ char* find_var_type(char* src, char* name) {
         bool is_const = false;
         bool is_param = false;
         int32_t kw_end = 0;
-        if (i + 4 <= n && (strcmp(stkt_str_slice(src, i, i + 4), "let ") == 0)) {
+        if (src[i] == 'l' && i + 4 <= n && (strcmp(stkt_str_slice(src, i, i + 4), "let ") == 0)) {
         is_let = true;
         kw_end = i + 4;
     }
-        if (i + 6 <= n && (strcmp(stkt_str_slice(src, i, i + 6), "const ") == 0)) {
+        if (src[i] == 'c' && i + 6 <= n && (strcmp(stkt_str_slice(src, i, i + 6), "const ") == 0)) {
         is_const = true;
         kw_end = i + 6;
     }
@@ -1610,7 +1685,7 @@ char* find_var_type(char* src, char* name) {
     }
         if (is_let || is_const || is_param) {
         int32_t name_start = kw_end;
-        if (name_start + vn <= n) {
+        if (name_start + vn <= n && src[name_start] == name[0]) {
         char* candidate = stkt_str_slice(src, name_start, name_start + vn);
         if ((strcmp(candidate, name) == 0)) {
         int32_t after_name = name_start + vn;
@@ -1648,6 +1723,10 @@ SyncNode parse_sync(char* src, int32_t start) {
         alias = tok_alias.text;
         p = tok_alias.next_pos;
     }
+        if (((int32_t)strlen(alias)) == 0 && ((strcmp(tok_path.text, "\"http\"") == 0) || (strcmp(tok_path.text, "\"ws\"") == 0))) {
+        char* quoted = tok_path.text;
+        alias = stkt_str_slice(quoted, 1, (((int32_t)strlen(quoted)) - 1));
+    }
         return (SyncNode){clean_path, alias, p};
 }
 
@@ -1664,7 +1743,7 @@ ParseResult parse_grouped_expr(char* src, int32_t start) {
         if (tok.kind == TokenKind_TokLParen) {
         depth = depth + 1;
         if (has_expr) {
-        expr_str = stkt_format("%s (", expr_str);
+        expr_str = stkt_format("%s (", STKT_STR(expr_str));
     }
         if ((!has_expr)) {
         expr_str = "(";
@@ -1679,7 +1758,7 @@ ParseResult parse_grouped_expr(char* src, int32_t start) {
         break;
     }
         if (has_expr) {
-        expr_str = stkt_format("%s )", expr_str);
+        expr_str = stkt_format("%s )", STKT_STR(expr_str));
     }
         if ((!has_expr)) {
         expr_str = ")";
@@ -1697,18 +1776,18 @@ ParseResult parse_grouped_expr(char* src, int32_t start) {
         Token m_tok = next_token(src, p);
         p = m_tok.next_pos;
         if (is_enum_name(src, t_text)) {
-        t_text = stkt_format("%s_%s", t_text, m_tok.text);
+        t_text = stkt_format("%s_%s", STKT_STR(t_text), STKT_STR(m_tok.text));
     }
         if (is_module_name(src, t_text)) {
-        t_text = stkt_format("%s_%s", t_text, m_tok.text);
+        t_text = stkt_format("%s_%s", STKT_STR(t_text), STKT_STR(m_tok.text));
     }
         if ((!is_enum_name(src, t_text)) && (!is_module_name(src, t_text))) {
-        t_text = stkt_format("%s.%s", t_text, m_tok.text);
+        t_text = stkt_format("%s.%s", STKT_STR(t_text), STKT_STR(m_tok.text));
     }
     }
     }
         if (has_expr) {
-        expr_str = stkt_format("%s %s", expr_str, t_text);
+        expr_str = stkt_format("%s %s", STKT_STR(expr_str), STKT_STR(t_text));
     }
         if ((!has_expr)) {
         expr_str = t_text;
@@ -1716,7 +1795,7 @@ ParseResult parse_grouped_expr(char* src, int32_t start) {
     }
     }
     }
-        return (ParseResult){stkt_format("(%s)", expr_str), p};
+        return (ParseResult){stkt_format("(%s)", STKT_STR(expr_str)), p};
 }
 
 bool is_valid_interp_var(char* var_expr) {
@@ -1724,15 +1803,19 @@ bool is_valid_interp_var(char* var_expr) {
         if (vn == 0) {
         return false;
     }
+        bool has_operand = false;
         int32_t k = 0;
         while (k < vn) {
         char ch = var_expr[k];
-        if ((!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.'))) {
+        if ((!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == ' ' || ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '(' || ch == ')'))) {
         return false;
+    }
+        if (is_alpha(ch) || is_digit(ch)) {
+        has_operand = true;
     }
         k = k + 1;
     }
-        return true;
+        return has_operand;
 }
 
 ParseResult parse_interpolated_str(char* s_val, int32_t next_p) {
@@ -1753,34 +1836,38 @@ ParseResult parse_interpolated_str(char* s_val, int32_t next_p) {
         if (j < n && s_val[j] == '}') {
         char* var_expr = stkt_str_slice(s_val, (i + 1), j);
         if (is_valid_interp_var(var_expr)) {
-        fmt_str = stkt_format("%s%%s", fmt_str);
+        char* c_arg = stkt_format("STKT_STR(%s)", STKT_STR(var_expr));
+        if ((strcmp(var_expr, "true") == 0) || (strcmp(var_expr, "false") == 0)) {
+        c_arg = stkt_str_concat(stkt_str_concat("\"", var_expr), "\"");
+    }
+        fmt_str = stkt_format("%s%%s", STKT_STR(fmt_str));
         if (has_arg) {
-        arg_str = stkt_format("%s, %s", arg_str, var_expr);
+        arg_str = stkt_format("%s, %s", STKT_STR(arg_str), STKT_STR(c_arg));
     }
         if ((!has_arg)) {
-        arg_str = var_expr;
+        arg_str = c_arg;
         has_arg = true;
     }
         i = j + 1;
     }
         if ((!is_valid_interp_var(var_expr))) {
-        fmt_str = stkt_format("%s{", fmt_str);
+        fmt_str = stkt_format("%s{", STKT_STR(fmt_str));
         i = i + 1;
     }
     }
         if (j >= n || s_val[j] != '}') {
-        fmt_str = stkt_format("%s{", fmt_str);
+        fmt_str = stkt_format("%s{", STKT_STR(fmt_str));
         i = i + 1;
     }
     }
         if (i < n && s_val[i] != '{') {
         if (s_val[i] == '%') {
-        fmt_str = stkt_format("%s%%%%", fmt_str);
+        fmt_str = stkt_format("%s%%%%", STKT_STR(fmt_str));
         i = i + 1;
     }
         if (i < n && s_val[i] != '{' && s_val[i] != '%') {
         char* ch_str = stkt_str_slice(s_val, i, (i + 1));
-        fmt_str = stkt_format("%s%s", fmt_str, ch_str);
+        fmt_str = stkt_format("%s%s", STKT_STR(fmt_str), STKT_STR(ch_str));
         i = i + 1;
     }
     }
@@ -1797,7 +1884,7 @@ ParseResult parse_idx_atom(char* src, int32_t start) {
         if (tok.kind == TokenKind_TokLParen) {
         ParseResult inside = parse_ternary(src, tok.next_pos);
         Token close_lp = next_token(src, inside.next_pos);
-        return (ParseResult){stkt_format("(%s)", inside.text), close_lp.next_pos};
+        return (ParseResult){stkt_format("(%s)", STKT_STR(inside.text)), close_lp.next_pos};
     }
         if (tok.kind == TokenKind_TokLen || (tok.kind == TokenKind_TokIdent && (strcmp(tok.text, "len") == 0))) {
         int32_t p_len = tok.next_pos;
@@ -1805,9 +1892,9 @@ ParseResult parse_idx_atom(char* src, int32_t start) {
         Token arg_tok = next_token(src, tok_lp.next_pos);
         Token rp_tok = next_token(src, arg_tok.next_pos);
         if (is_slice_var(src, arg_tok.text)) {
-        return (ParseResult){stkt_format("STKT_SLICE_LEN(%s)", arg_tok.text), rp_tok.next_pos};
+        return (ParseResult){stkt_format("STKT_SLICE_LEN(%s)", STKT_STR(arg_tok.text)), rp_tok.next_pos};
     }
-        return (ParseResult){stkt_format("((int32_t)strlen(%s))", arg_tok.text), rp_tok.next_pos};
+        return (ParseResult){stkt_format("((int32_t)strlen(%s))", STKT_STR(arg_tok.text)), rp_tok.next_pos};
     }
         if (tok.kind == TokenKind_TokInt) {
         return (ParseResult){tok.text, tok.next_pos};
@@ -1825,7 +1912,7 @@ ParseResult parse_idx_atom(char* src, int32_t start) {
     }
         while (tok_next.kind == TokenKind_TokDot && (!is_range_dot)) {
         Token field_tok = next_token(src, tok_next.next_pos);
-        id_text = stkt_format("%s.%s", id_text, field_tok.text);
+        id_text = stkt_format("%s.%s", STKT_STR(id_text), STKT_STR(field_tok.text));
         p_id = field_tok.next_pos;
         tok_next = next_token(src, p_id);
         if (tok_next.kind == TokenKind_TokDot) {
@@ -1848,7 +1935,7 @@ ParseResult parse_idx_expr(char* src, int32_t start) {
         return res;
     }
         ParseResult rhs = parse_idx_atom(src, op_tok.next_pos);
-        char* combined = stkt_format("%s %s %s", res.text, op_tok.text, rhs.text);
+        char* combined = stkt_format("%s %s %s", STKT_STR(res.text), STKT_STR(op_tok.text), STKT_STR(rhs.text));
         res = (ParseResult){combined, rhs.next_pos};
     }
         return res;
@@ -1865,7 +1952,7 @@ ParseResult parse_primary(char* src, int32_t start) {
         p = tok_arr_pop.next_pos;
         Token tok_rp_pop = next_token(src, p);
         p = tok_rp_pop.next_pos;
-        return (ParseResult){stkt_format("STKT_SLICE_POP(%s)", tok_arr_pop.text), p};
+        return (ParseResult){stkt_format("STKT_SLICE_POP(%s)", STKT_STR(tok_arr_pop.text)), p};
     }
         if (tok_primary.kind == TokenKind_TokLen || (tok_primary.kind == TokenKind_TokIdent && (strcmp(tok_primary.text, "len") == 0))) {
         p = tok_primary.next_pos;
@@ -1876,9 +1963,9 @@ ParseResult parse_primary(char* src, int32_t start) {
         Token tok_rp_len = next_token(src, p);
         p = tok_rp_len.next_pos;
         if (is_slice_var(src, len_arg_res.text)) {
-        return (ParseResult){stkt_format("STKT_SLICE_LEN(%s)", len_arg_res.text), p};
+        return (ParseResult){stkt_format("STKT_SLICE_LEN(%s)", STKT_STR(len_arg_res.text)), p};
     }
-        return (ParseResult){stkt_format("((int32_t)strlen(%s))", len_arg_res.text), p};
+        return (ParseResult){stkt_format("((int32_t)strlen(%s))", STKT_STR(len_arg_res.text)), p};
     }
         if (tok_primary.kind == TokenKind_TokStr) {
         return parse_interpolated_str(tok_primary.text, tok_primary.next_pos);
@@ -1920,7 +2007,8 @@ ParseResult parse_primary(char* src, int32_t start) {
     }
         p = lambda_peek.next_pos;
     }
-        return (ParseResult){"__lambda_0", p};
+        int32_t lam_pos = tok_primary.next_pos;
+        return (ParseResult){stkt_format("__lambda_%s", STKT_STR(lam_pos)), p};
     }
         if (tok_primary.kind == TokenKind_TokLBracket) {
         p = tok_primary.next_pos;
@@ -1932,7 +2020,7 @@ ParseResult parse_primary(char* src, int32_t start) {
         ParseResult elem_res = parse_primary(src, p);
         p = elem_res.next_pos;
         if (has_elem) {
-        elems_str = stkt_format("%s, %s", elems_str, elem_res.text);
+        elems_str = stkt_format("%s, %s", STKT_STR(elems_str), STKT_STR(elem_res.text));
     }
         if ((!has_elem)) {
         elems_str = elem_res.text;
@@ -1948,7 +2036,7 @@ ParseResult parse_primary(char* src, int32_t start) {
         if (tok_first_elem.kind == TokenKind_TokRBracket) {
         p = tok_first_elem.next_pos;
     }
-        char* lit_str = stkt_format("{%s}", elems_str);
+        char* lit_str = stkt_format("{%s}", STKT_STR(elems_str));
         return (ParseResult){lit_str, p};
     }
         if (tok_primary.kind == TokenKind_TokLParen) {
@@ -1962,7 +2050,7 @@ ParseResult parse_primary(char* src, int32_t start) {
         return (ParseResult){gen_cast(node_cast), cast_val.next_pos};
     }
         ParseResult grp_res = parse_ternary(src, p);
-        char* grp_text = stkt_format("(%s)", grp_res.text);
+        char* grp_text = stkt_format("(%s)", STKT_STR(grp_res.text));
         Token tok_close_grp = next_token(src, grp_res.next_pos);
         int32_t grp_p = tok_close_grp.next_pos;
         while (true) {
@@ -1996,10 +2084,25 @@ ParseResult parse_primary(char* src, int32_t start) {
         p = tok_primary.next_pos;
         Token tok_scan = next_token(src, p);
         p = tok_scan.next_pos;
+        char* prompt = "";
         Token tok_type = next_token(src, p);
+        if (tok_scan.kind == TokenKind_TokLParen && (!is_primitive_type(tok_type.text))) {
+        ParseResult prompt_res = parse_ternary(src, p);
+        prompt = prompt_res.text;
+        Token tok_comma = next_token(src, prompt_res.next_pos);
+        tok_type = next_token(src, tok_comma.next_pos);
+    }
         p = tok_type.next_pos;
+        if (tok_scan.kind == TokenKind_TokLParen) {
+        Token tok_scan_rp = next_token(src, p);
+        p = tok_scan_rp.next_pos;
+    }
         ScanNode node_scan = (ScanNode){tok_type.text, p};
-        return (ParseResult){gen_scan(node_scan), p};
+        char* scan_code = gen_scan(node_scan);
+        if (((int32_t)strlen(prompt)) > 0) {
+        scan_code = stkt_format("(printf(\"%%s\", %s), fflush(stdout), %s)", STKT_STR(prompt), STKT_STR(scan_code));
+    }
+        return (ParseResult){scan_code, p};
     }
         if (tok_primary.kind == TokenKind_TokIdent) {
         p = tok_primary.next_pos;
@@ -2015,7 +2118,7 @@ ParseResult parse_primary(char* src, int32_t start) {
         ParseResult arg_res = parse_ternary(src, p);
         p = arg_res.next_pos;
         if (has_arg) {
-        args_str = stkt_format("%s, %s", args_str, arg_res.text);
+        args_str = stkt_format("%s, %s", STKT_STR(args_str), STKT_STR(arg_res.text));
     }
         if ((!has_arg)) {
         args_str = arg_res.text;
@@ -2034,10 +2137,10 @@ ParseResult parse_primary(char* src, int32_t start) {
         if (is_struct_name(src, tok_primary.text)) {
         char* l_b = "{";
         char* r_b = "}";
-        res_text = stkt_format("(%s)%s%s%s", tok_primary.text, l_b, args_str, r_b);
+        res_text = stkt_format("(%s)%s%s%s", STKT_STR(tok_primary.text), STKT_STR(l_b), STKT_STR(args_str), STKT_STR(r_b));
     }
         if ((!is_struct_name(src, tok_primary.text))) {
-        res_text = stkt_format("%s(%s)", tok_primary.text, args_str);
+        res_text = stkt_format("%s(%s)", STKT_STR(tok_primary.text), STKT_STR(args_str));
     }
     }
         if (tok_peek.kind == TokenKind_TokLBracket) {
@@ -2053,13 +2156,13 @@ ParseResult parse_primary(char* src, int32_t start) {
         p = end_res.next_pos;
         Token tok_rb = next_token(src, p);
         p = tok_rb.next_pos;
-        res_text = stkt_format("stkt_str_slice(%s, %s, %s)", tok_primary.text, idx_res.text, end_res.text);
+        res_text = stkt_format("stkt_str_slice(%s, %s, %s)", STKT_STR(tok_primary.text), STKT_STR(idx_res.text), STKT_STR(end_res.text));
     }
     }
         if (tok_close.kind != TokenKind_TokDot) {
         p = tok_close.next_pos;
         if (is_slice_var(src, tok_primary.text)) {
-        res_text = stkt_format("%s.buf->data[%s]", tok_primary.text, idx_res.text);
+        res_text = stkt_format("%s.buf->data[%s]", STKT_STR(tok_primary.text), STKT_STR(idx_res.text));
     }
         if ((!is_slice_var(src, tok_primary.text))) {
         IndexAccessNode node_access = (IndexAccessNode){tok_primary.text, idx_res.text, p};
@@ -2082,7 +2185,7 @@ ParseResult parse_primary(char* src, int32_t start) {
         ParseResult dot_arg_res = parse_ternary(src, p);
         p = dot_arg_res.next_pos;
         if (dot_has_args) {
-        dot_args = stkt_format("%s, %s", dot_args, dot_arg_res.text);
+        dot_args = stkt_format("%s, %s", STKT_STR(dot_args), STKT_STR(dot_arg_res.text));
     }
         if ((!dot_has_args)) {
         dot_args = dot_arg_res.text;
@@ -2102,65 +2205,65 @@ ParseResult parse_primary(char* src, int32_t start) {
         char* member_name = member_tok.text;
         if (is_module_name(src, target_name)) {
         if ((strcmp(target_name, "math") == 0) && ((strcmp(member_name, "sqrt") == 0) || (strcmp(member_name, "pow") == 0) || (strcmp(member_name, "floor") == 0) || (strcmp(member_name, "ceil") == 0) || (strcmp(member_name, "sin") == 0) || (strcmp(member_name, "cos") == 0))) {
-        res_text = stkt_format("%s(%s)", member_name, dot_args);
+        res_text = stkt_format("%s(%s)", STKT_STR(member_name), STKT_STR(dot_args));
     }
         if ((strcmp(target_name, "math") != 0) || ((strcmp(member_name, "sqrt") != 0) && (strcmp(member_name, "pow") != 0) && (strcmp(member_name, "floor") != 0) && (strcmp(member_name, "ceil") != 0) && (strcmp(member_name, "sin") != 0) && (strcmp(member_name, "cos") != 0))) {
-        res_text = stkt_format("%s_%s(%s)", target_name, member_name, dot_args);
+        res_text = stkt_format("%s_%s(%s)", STKT_STR(target_name), STKT_STR(member_name), STKT_STR(dot_args));
     }
     }
         if ((!is_module_name(src, target_name)) && is_hmap_var(src, target_name)) {
         bool is_str_map = is_hmap_str_str(src, target_name);
         if ((strcmp(member_name, "set") == 0)) {
         if (is_str_map) {
-        res_text = stkt_format("__stkt_map_set_str_str(%s, %s)", target_name, dot_args);
+        res_text = stkt_format("__stkt_map_set_str_str(%s, %s)", STKT_STR(target_name), STKT_STR(dot_args));
     }
         if ((!is_str_map)) {
-        res_text = stkt_format("__stkt_map_set_str_i32(%s, %s)", target_name, dot_args);
+        res_text = stkt_format("__stkt_map_set_str_i32(%s, %s)", STKT_STR(target_name), STKT_STR(dot_args));
     }
     }
         if ((strcmp(member_name, "has") == 0)) {
         if (is_str_map) {
-        res_text = stkt_format("__stkt_map_has_str_str(%s, %s)", target_name, dot_args);
+        res_text = stkt_format("__stkt_map_has_str_str(%s, %s)", STKT_STR(target_name), STKT_STR(dot_args));
     }
         if ((!is_str_map)) {
-        res_text = stkt_format("__stkt_map_has_str_i32(%s, %s)", target_name, dot_args);
+        res_text = stkt_format("__stkt_map_has_str_i32(%s, %s)", STKT_STR(target_name), STKT_STR(dot_args));
     }
     }
         if ((strcmp(member_name, "keys") == 0)) {
         if (is_str_map) {
-        res_text = stkt_format("__stkt_map_keys_str_str(%s)", target_name);
+        res_text = stkt_format("__stkt_map_keys_str_str(%s)", STKT_STR(target_name));
     }
         if ((!is_str_map)) {
-        res_text = stkt_format("__stkt_map_keys_str_i32(%s)", target_name);
+        res_text = stkt_format("__stkt_map_keys_str_i32(%s)", STKT_STR(target_name));
     }
     }
         if ((strcmp(member_name, "get") == 0)) {
         if (is_str_map) {
-        res_text = stkt_format("__stkt_map_get_str_str(%s, %s)", target_name, dot_args);
+        res_text = stkt_format("__stkt_map_get_str_str(%s, %s)", STKT_STR(target_name), STKT_STR(dot_args));
     }
         if ((!is_str_map)) {
-        res_text = stkt_format("__stkt_map_get_str_i32(%s, %s)", target_name, dot_args);
+        res_text = stkt_format("__stkt_map_get_str_i32(%s, %s)", STKT_STR(target_name), STKT_STR(dot_args));
     }
     }
     }
         if ((!is_module_name(src, target_name)) && (!is_hmap_var(src, target_name))) {
         if ((strcmp(member_name, "trim") == 0)) {
-        res_text = stkt_format("stkt_str_trim(%s)", target_name);
+        res_text = stkt_format("stkt_str_trim(%s)", STKT_STR(target_name));
     }
         if ((strcmp(member_name, "split") == 0)) {
-        res_text = stkt_format("stkt_str_split(%s, %s)", target_name, dot_args);
+        res_text = stkt_format("stkt_str_split(%s, %s)", STKT_STR(target_name), STKT_STR(dot_args));
     }
         if ((strcmp(member_name, "contains") == 0)) {
-        res_text = stkt_format("stkt_str_contains(%s, %s)", target_name, dot_args);
+        res_text = stkt_format("stkt_str_contains(%s, %s)", STKT_STR(target_name), STKT_STR(dot_args));
     }
         if ((strcmp(member_name, "trim") != 0) && (strcmp(member_name, "split") != 0) && (strcmp(member_name, "contains") != 0)) {
         if (dot_has_args) {
-        dot_args = stkt_format("%s, %s", target_name, dot_args);
+        dot_args = stkt_format("%s, %s", STKT_STR(target_name), STKT_STR(dot_args));
     }
         if ((!dot_has_args)) {
         dot_args = target_name;
     }
-        res_text = stkt_format("%s(%s)", member_name, dot_args);
+        res_text = stkt_format("%s(%s)", STKT_STR(member_name), STKT_STR(dot_args));
     }
     }
     }
@@ -2210,7 +2313,7 @@ ParseResult parse_term(char* src, int32_t start) {
         return res;
     }
         ParseResult rhs = parse_primary(src, op_tok.next_pos);
-        char* combined = stkt_format("%s %s %s", res.text, op_tok.text, rhs.text);
+        char* combined = stkt_format("%s %s %s", STKT_STR(res.text), STKT_STR(op_tok.text), STKT_STR(rhs.text));
         res = (ParseResult){combined, rhs.next_pos};
     }
         return res;
@@ -2241,10 +2344,10 @@ ParseResult parse_additive(char* src, int32_t start) {
         bool is_s = is_str_operand(src, res.text) || is_str_operand(src, rhs.text);
         char* combined = "";
         if (is_s && op_tok.kind == TokenKind_TokPlus) {
-        combined = stkt_format("stkt_str_concat(%s, %s)", res.text, rhs.text);
+        combined = stkt_format("stkt_str_concat(%s, %s)", STKT_STR(res.text), STKT_STR(rhs.text));
     }
         if ((!is_s) || op_tok.kind != TokenKind_TokPlus) {
-        combined = stkt_format("%s %s %s", res.text, op_tok.text, rhs.text);
+        combined = stkt_format("%s %s %s", STKT_STR(res.text), STKT_STR(op_tok.text), STKT_STR(rhs.text));
     }
         res = (ParseResult){combined, rhs.next_pos};
     }
@@ -2259,7 +2362,7 @@ ParseResult parse_relational(char* src, int32_t start) {
         return res;
     }
         ParseResult rhs = parse_additive(src, op_tok.next_pos);
-        char* combined = stkt_format("%s %s %s", res.text, op_tok.text, rhs.text);
+        char* combined = stkt_format("%s %s %s", STKT_STR(res.text), STKT_STR(op_tok.text), STKT_STR(rhs.text));
         res = (ParseResult){combined, rhs.next_pos};
     }
         return res;
@@ -2276,13 +2379,13 @@ ParseResult parse_equality(char* src, int32_t start) {
         bool is_s = is_str_operand(src, res.text) || is_str_operand(src, rhs.text);
         char* combined = "";
         if (is_s && op_tok.kind == TokenKind_TokEq) {
-        combined = stkt_format("(strcmp(%s, %s) == 0)", res.text, rhs.text);
+        combined = stkt_format("(strcmp(%s, %s) == 0)", STKT_STR(res.text), STKT_STR(rhs.text));
     }
         if (is_s && op_tok.kind == TokenKind_TokNe) {
-        combined = stkt_format("(strcmp(%s, %s) != 0)", res.text, rhs.text);
+        combined = stkt_format("(strcmp(%s, %s) != 0)", STKT_STR(res.text), STKT_STR(rhs.text));
     }
         if ((!is_s)) {
-        combined = stkt_format("%s %s %s", res.text, op_tok.text, rhs.text);
+        combined = stkt_format("%s %s %s", STKT_STR(res.text), STKT_STR(op_tok.text), STKT_STR(rhs.text));
     }
         res = (ParseResult){combined, rhs.next_pos};
     }
@@ -2297,7 +2400,7 @@ ParseResult parse_logical_and(char* src, int32_t start) {
         return res;
     }
         ParseResult rhs = parse_equality(src, op_tok.next_pos);
-        char* combined = stkt_format("%s && %s", res.text, rhs.text);
+        char* combined = stkt_format("%s && %s", STKT_STR(res.text), STKT_STR(rhs.text));
         res = (ParseResult){combined, rhs.next_pos};
     }
         return res;
@@ -2311,7 +2414,7 @@ ParseResult parse_expr(char* src, int32_t start) {
         return res;
     }
         ParseResult rhs = parse_logical_and(src, op_tok.next_pos);
-        char* combined = stkt_format("%s || %s", res.text, rhs.text);
+        char* combined = stkt_format("%s || %s", STKT_STR(res.text), STKT_STR(rhs.text));
         res = (ParseResult){combined, rhs.next_pos};
     }
         return res;
@@ -2356,7 +2459,7 @@ LetNode parse_let(char* src, int32_t start) {
         p = tok_elem.next_pos;
         Token tok_rb = next_token(src, p);
         p = tok_rb.next_pos;
-        type_name = stkt_format("[%s]", tok_elem.text);
+        type_name = stkt_format("[%s]", STKT_STR(tok_elem.text));
     }
         if ((strcmp(tok_t.text, "hmap") == 0)) {
         p = tok_t.next_pos;
@@ -2406,9 +2509,12 @@ LetNode parse_let(char* src, int32_t start) {
         Token tok_close = next_token(src, p);
         p = tok_close.next_pos;
         int32_t cap = tok_num.val;
-        type_name = stkt_format("%s[%s]", tok_t.text, cap);
+        type_name = stkt_format("%s[%s]", STKT_STR(tok_t.text), STKT_STR(cap));
     }
         Token tok_eq = next_token(src, p);
+        if (tok_eq.kind != TokenKind_TokAssign) {
+        return (LetNode){tok_ident.text, type_name, "", p};
+    }
         p = tok_eq.next_pos;
     }
         ParseResult expr_res = parse_ternary(src, p);
@@ -2423,6 +2529,9 @@ LetNode parse_let(char* src, int32_t start) {
     }
         if ((strcmp(str_val, "true") == 0) || (strcmp(str_val, "false") == 0)) {
         type_name = "bool";
+    }
+        if ((strcmp(type_name, "i32") == 0) && ((int32_t)strlen(str_val)) > 0 && ((!is_digit(str_val[0])) || stkt_str_contains(str_val, "."))) {
+        type_name = "__auto_type";
     }
     }
         return (LetNode){tok_ident.text, type_name, str_val, p};
@@ -2499,7 +2608,7 @@ CallNode parse_call(char* src, int32_t start) {
         ParseResult arg_res = parse_ternary(src, p);
         p = arg_res.next_pos;
         if (has_arg) {
-        args_str = stkt_format("%s, %s", args_str, arg_res.text);
+        args_str = stkt_format("%s, %s", STKT_STR(args_str), STKT_STR(arg_res.text));
     }
         if ((!has_arg)) {
         args_str = arg_res.text;
@@ -2581,7 +2690,7 @@ ParseResult collect_until_semi(char* src, int32_t start) {
         break;
     }
         if (has_text) {
-        text = stkt_format("%s %s", text, tok.text);
+        text = stkt_format("%s %s", STKT_STR(text), STKT_STR(tok.text));
     }
         if ((!has_text)) {
         text = tok.text;
@@ -2590,6 +2699,24 @@ ParseResult collect_until_semi(char* src, int32_t start) {
         p = tok.next_pos;
     }
         return (ParseResult){text, p};
+}
+
+ParseResult parse_for_init(char* src, int32_t start) {
+        Token tok_let = next_token(src, start);
+        if (tok_let.kind != TokenKind_TokLet) {
+        return collect_until_semi(src, start);
+    }
+        Token tok_name = next_token(src, tok_let.next_pos);
+        int32_t p = tok_name.next_pos;
+        char* c_type = "int32_t";
+        Token tok_colon = next_token(src, p);
+        if (tok_colon.kind == TokenKind_TokColon) {
+        Token tok_type = next_token(src, tok_colon.next_pos);
+        c_type = to_c_type(tok_type.text);
+        p = tok_type.next_pos;
+    }
+        ParseResult rest = collect_until_semi(src, p);
+        return (ParseResult){stkt_format("%s %s %s", STKT_STR(c_type), STKT_STR(tok_name.text), STKT_STR(rest.text)), rest.next_pos};
 }
 
 ParseResult collect_until_brace(char* src, int32_t start) {
@@ -2602,7 +2729,7 @@ ParseResult collect_until_brace(char* src, int32_t start) {
         break;
     }
         if (has_text) {
-        text = stkt_format("%s %s", text, tok.text);
+        text = stkt_format("%s %s", STKT_STR(text), STKT_STR(tok.text));
     }
         if ((!has_text)) {
         text = tok.text;
@@ -2650,7 +2777,7 @@ TypeDeclNode parse_typedecl(char* src, int32_t start) {
         FieldNode field_node = parse_field(src, p);
         p = field_node.next;
         char* field_code = gen_field(field_node);
-        field_str = stkt_format("%s%s\n", field_str, field_code);
+        field_str = stkt_format("%s%s\n", STKT_STR(field_str), STKT_STR(field_code));
     }
         return (TypeDeclNode){struct_ident, field_str, p};
 }
@@ -2677,7 +2804,7 @@ EnumNode parse_enum(char* src, int32_t start) {
         if (sep.kind == TokenKind_TokComma) {
         p = sep.next_pos;
     }
-        variant_str = stkt_format("%s    %s_%s,\n", variant_str, enum_ident, var_tok.text);
+        variant_str = stkt_format("%s    %s_%s,\n", STKT_STR(variant_str), STKT_STR(enum_ident), STKT_STR(var_tok.text));
     }
         return (EnumNode){enum_ident, variant_str, p};
 }
@@ -2769,12 +2896,12 @@ StmtResult parse_stmt(char* src, int32_t start) {
         if (tok_after_mem.kind == TokenKind_TokAssign) {
         int32_t p_val = tok_after_mem.next_pos;
         ParseResult dot_val_res = parse_ternary(src, p_val);
-        char* code_assign = stkt_format("    %s.%s = %s;", tok.text, member_tok.text, dot_val_res.text);
+        char* code_assign = stkt_format("    %s.%s = %s;", STKT_STR(tok.text), STKT_STR(member_tok.text), STKT_STR(dot_val_res.text));
         return (StmtResult){code_assign, dot_val_res.next_pos};
     }
         if (tok_after_mem.kind == TokenKind_TokLParen) {
         ParseResult call_primary = parse_primary(src, start);
-        char* code_call = stkt_format("    %s;", call_primary.text);
+        char* code_call = stkt_format("    %s;", STKT_STR(call_primary.text));
         return (StmtResult){code_call, call_primary.next_pos};
     }
     }
@@ -2827,7 +2954,7 @@ StmtResult parse_stmt(char* src, int32_t start) {
         break;
     }
         p = stmt.next_pos;
-        while_body = stkt_format("%s    %s\n", while_body, stmt.code);
+        while_body = stkt_format("%s    %s\n", STKT_STR(while_body), STKT_STR(stmt.code));
     }
         WhileNode n_while = (WhileNode){con_res.text, while_body, p};
         return (StmtResult){gen_while(n_while), p};
@@ -2850,7 +2977,7 @@ StmtResult parse_stmt(char* src, int32_t start) {
         break;
     }
         p = stmt2.next_pos;
-        if_body = stkt_format("%s    %s\n", if_body, stmt2.code);
+        if_body = stkt_format("%s    %s\n", STKT_STR(if_body), STKT_STR(stmt2.code));
     }
         char* else_body = "";
         Token tok_else = next_token(src, p);
@@ -2860,7 +2987,7 @@ StmtResult parse_stmt(char* src, int32_t start) {
         if (peek_after_else.kind == TokenKind_TokIf) {
         StmtResult stmt_elif = parse_stmt(src, p);
         p = stmt_elif.next_pos;
-        else_body = stkt_format("    %s\n", stmt_elif.code);
+        else_body = stkt_format("    %s\n", STKT_STR(stmt_elif.code));
     }
         if (peek_after_else.kind != TokenKind_TokIf) {
         Token tok_else_lbrace = peek_after_else;
@@ -2876,7 +3003,7 @@ StmtResult parse_stmt(char* src, int32_t start) {
         break;
     }
         p = stmt3.next_pos;
-        else_body = stkt_format("%s    %s\n", else_body, stmt3.code);
+        else_body = stkt_format("%s    %s\n", STKT_STR(else_body), STKT_STR(stmt3.code));
     }
     }
     }
@@ -2907,7 +3034,7 @@ StmtResult parse_stmt(char* src, int32_t start) {
         break;
     }
         p = stmt_forin.next_pos;
-        body_str = stkt_format("%s    %s\n", body_str, stmt_forin.code);
+        body_str = stkt_format("%s    %s\n", STKT_STR(body_str), STKT_STR(stmt_forin.code));
     }
         ForinNode n_forin = (ForinNode){ident_name, col_str, body_str, p};
         return (StmtResult){gen_for_in(n_forin), p};
@@ -2915,7 +3042,7 @@ StmtResult parse_stmt(char* src, int32_t start) {
         if (tok_first.kind == TokenKind_TokLParen) {
         p = tok_first.next_pos;
     }
-        ParseResult init_res = collect_until_semi(src, p);
+        ParseResult init_res = parse_for_init(src, p);
         p = init_res.next_pos;
         char* init_str = init_res.text;
         ParseResult cond_res2 = collect_until_semi(src, p);
@@ -2942,7 +3069,7 @@ StmtResult parse_stmt(char* src, int32_t start) {
         break;
     }
         p = stmt_forc.next_pos;
-        for_body = stkt_format("%s    %s\n", for_body, stmt_forc.code);
+        for_body = stkt_format("%s    %s\n", STKT_STR(for_body), STKT_STR(stmt_forc.code));
     }
         ForNode n_for_c = (ForNode){init_str, cond_str, iter_str, for_body, p};
         return (StmtResult){gen_for(n_for_c), p};
@@ -2974,7 +3101,7 @@ StmtResult parse_stmt(char* src, int32_t start) {
         break;
     }
         p = stmt_loop.next_pos;
-        loop_body = stkt_format("%s    %s\n", loop_body, stmt_loop.code);
+        loop_body = stkt_format("%s    %s\n", STKT_STR(loop_body), STKT_STR(stmt_loop.code));
     }
         LoopNode n_loop = (LoopNode){times_str, step_str, loop_body, p};
         return (StmtResult){gen_loop(n_loop), p};
@@ -3010,11 +3137,11 @@ StmtResult parse_stmt(char* src, int32_t start) {
         break;
     }
         p = stmt_case.next_pos;
-        case_body = stkt_format("%s        %s\n", case_body, stmt_case.code);
+        case_body = stkt_format("%s        %s\n", STKT_STR(case_body), STKT_STR(stmt_case.code));
     }
         CaseNode n_case = (CaseNode){val_res.text, case_body, false, p};
         char* c_code = gen_case(n_case);
-        all_cases = stkt_format("%s%s", all_cases, c_code);
+        all_cases = stkt_format("%s%s", STKT_STR(all_cases), STKT_STR(c_code));
     }
         if (tok_case_peek.kind == TokenKind_TokDefault) {
         p = tok_case_peek.next_pos;
@@ -3032,11 +3159,11 @@ StmtResult parse_stmt(char* src, int32_t start) {
         break;
     }
         p = stmt_def.next_pos;
-        def_body = stkt_format("%s        %s\n", def_body, stmt_def.code);
+        def_body = stkt_format("%s        %s\n", STKT_STR(def_body), STKT_STR(stmt_def.code));
     }
         CaseNode n_def = (CaseNode){"", def_body, true, p};
         char* d_code = gen_case(n_def);
-        all_cases = stkt_format("%s%s", all_cases, d_code);
+        all_cases = stkt_format("%s%s", STKT_STR(all_cases), STKT_STR(d_code));
     }
     }
         MatchNode n_match = (MatchNode){match_cond_res.text, all_cases, p};
@@ -3061,7 +3188,7 @@ ProcNode parse_proc(char* src, int32_t start) {
         p = ret_elem.next_pos;
         Token ret_rb = next_token(src, p);
         p = ret_rb.next_pos;
-        ret_type_name = stkt_format("stkt_slice_%s", ret_elem.text);
+        ret_type_name = stkt_format("stkt_slice_%s", STKT_STR(ret_elem.text));
     }
         Token tok_lparen = next_token(src, p);
         p = tok_lparen.next_pos;
@@ -3082,16 +3209,16 @@ ProcNode parse_proc(char* src, int32_t start) {
         p = elem_tok.next_pos;
         Token rb_tok = next_token(src, p);
         p = rb_tok.next_pos;
-        c_type = stkt_format("stkt_slice_%s", elem_tok.text);
+        c_type = stkt_format("stkt_slice_%s", STKT_STR(elem_tok.text));
     }
         if (p_type.kind != TokenKind_TokLBracket) {
         c_type = to_c_type(p_type.text);
     }
         if (has_param) {
-        params_str = stkt_format("%s, %s %s", params_str, c_type, p_name.text);
+        params_str = stkt_format("%s, %s %s", STKT_STR(params_str), STKT_STR(c_type), STKT_STR(p_name.text));
     }
         if ((!has_param)) {
-        params_str = stkt_format("%s %s", c_type, p_name.text);
+        params_str = stkt_format("%s %s", STKT_STR(c_type), STKT_STR(p_name.text));
         has_param = true;
     }
         Token sep = next_token(src, p);
@@ -3118,7 +3245,7 @@ ProcNode parse_proc(char* src, int32_t start) {
         break;
     }
         p = stmt.next_pos;
-        body_str = stkt_format("%s    %s\n", body_str, stmt.code);
+        body_str = stkt_format("%s    %s\n", STKT_STR(body_str), STKT_STR(stmt.code));
     }
         return (ProcNode){tok_name.text, ret_type_name, params_str, body_str, p};
 }
@@ -3126,7 +3253,6 @@ ProcNode parse_proc(char* src, int32_t start) {
 char* extract_lambdas(char* src) {
         int32_t p = 0;
         char* out = "";
-        char* l_id = "0";
         while (true) {
         Token tok = next_token(src, p);
         if (tok.kind == TokenKind_TokEof) {
@@ -3138,7 +3264,6 @@ char* extract_lambdas(char* src) {
         p = tok_col.next_pos;
         Token ret_t = next_token(src, p);
         p = ret_t.next_pos;
-        char* c_ret = to_c_type(ret_t.text);
         Token tok_lp = next_token(src, p);
         p = tok_lp.next_pos;
         char* params_str = "";
@@ -3154,10 +3279,10 @@ char* extract_lambdas(char* src) {
         p = p_type.next_pos;
         char* c_type = to_c_type(p_type.text);
         if (has_param) {
-        params_str = stkt_format("%s, %s %s", params_str, c_type, p_name.text);
+        params_str = stkt_format("%s, %s %s", STKT_STR(params_str), STKT_STR(c_type), STKT_STR(p_name.text));
     }
         if ((!has_param)) {
-        params_str = stkt_format("%s %s", c_type, p_name.text);
+        params_str = stkt_format("%s %s", STKT_STR(c_type), STKT_STR(p_name.text));
         has_param = true;
     }
         Token sep = next_token(src, p);
@@ -3184,11 +3309,13 @@ char* extract_lambdas(char* src) {
         break;
     }
         p = lam_stmt.next_pos;
-        body_str = stkt_format("%s    %s\n", body_str, lam_stmt.code);
+        body_str = stkt_format("%s    %s\n", STKT_STR(body_str), STKT_STR(lam_stmt.code));
     }
+        int32_t lam_pos = tok.next_pos;
+        char* l_id = stkt_format("%s", STKT_STR(lam_pos));
         LambdaNode node_lam = (LambdaNode){l_id, ret_t.text, params_str, body_str, p};
         char* def_code = gen_lambda(node_lam);
-        out = stkt_format("%s%s\n", out, def_code);
+        out = stkt_format("%s%s\n", STKT_STR(out), STKT_STR(def_code));
     }
         if (tok.kind != TokenKind_TokLambda) {
         p = tok.next_pos;
@@ -3202,6 +3329,9 @@ ProgramParts parse_program_defs(char* src, char* alias, stkt_slice_str synced_fi
         char* types = "";
         char* decls = "";
         char* procs = extract_lambdas(src);
+        char* sub_procs = "";
+        char* defines = "";
+        char* undefs = "";
         while (true) {
         Token tok = next_token(src, p);
         if (tok.kind == TokenKind_TokEof) {
@@ -3219,27 +3349,27 @@ ProgramParts parse_program_defs(char* src, char* alias, stkt_slice_str synced_fi
         TypeDeclNode n_type = parse_typedecl(src, p);
         p = n_type.next;
         char* type_c = gen_typedecl(n_type);
-        types = stkt_format("%s%s\n", types, type_c);
+        types = stkt_format("%s%s\n", STKT_STR(types), STKT_STR(type_c));
     }
         if (tok.kind == TokenKind_TokEnum) {
         EnumNode n_enum = parse_enum(src, p);
         p = n_enum.next;
         char* enum_c = gen_enum(n_enum);
-        types = stkt_format("%s%s\n", types, enum_c);
+        types = stkt_format("%s%s\n", STKT_STR(types), STKT_STR(enum_c));
     }
         if (tok.kind == TokenKind_TokSync) {
         SyncNode n_sync = parse_sync(src, p);
         p = n_sync.next;
         char* mod_file = n_sync.module_path;
-        char* sync_key = stkt_format("%s:%s", n_sync.alias, mod_file);
+        char* sync_key = stkt_format("%s:%s", STKT_STR(n_sync.alias), STKT_STR(mod_file));
         if ((!is_already_sync(synced_files, sync_key))) {
         STKT_SLICE_APPEND(synced_files, sync_key);
-        char* mod_code = read_text(mod_file);
+        char* mod_code = read_module(mod_file);
         if (((int32_t)strlen(mod_code)) > 0) {
         ProgramParts sub = parse_program_defs(mod_code, n_sync.alias, synced_files);
-        types = stkt_format("%s%s\n", types, sub.types);
-        decls = stkt_format("%s%s\n", decls, sub.decls);
-        procs = stkt_format("%s%s\n", procs, sub.procs);
+        types = stkt_format("%s%s\n", STKT_STR(types), STKT_STR(sub.types));
+        decls = stkt_format("%s%s\n", STKT_STR(decls), STKT_STR(sub.decls));
+        sub_procs = stkt_format("%s%s\n", STKT_STR(sub_procs), STKT_STR(sub.procs));
     }
     }
     }
@@ -3249,13 +3379,15 @@ ProgramParts parse_program_defs(char* src, char* alias, stkt_slice_str synced_fi
         char* c_ret = to_c_type(n_proc.ret_type);
         if (((int32_t)strlen(alias)) > 0) {
         char* proc_c_alias = gen_aliased_proc(n_proc, alias);
-        procs = stkt_format("%s%s\n", procs, proc_c_alias);
-        decls = stkt_format("%s%s %s_%s(%s);\n", decls, c_ret, alias, n_proc.name, n_proc.params);
+        procs = stkt_format("%s%s\n", STKT_STR(procs), STKT_STR(proc_c_alias));
+        defines = stkt_format("%s#define %s(...) %s_%s(__VA_ARGS__)\n", STKT_STR(defines), STKT_STR(n_proc.name), STKT_STR(alias), STKT_STR(n_proc.name));
+        undefs = stkt_format("%s#undef %s\n", STKT_STR(undefs), STKT_STR(n_proc.name));
+        decls = stkt_format("%s%s %s_%s(%s);\n", STKT_STR(decls), STKT_STR(c_ret), STKT_STR(alias), STKT_STR(n_proc.name), STKT_STR(n_proc.params));
     }
         if (((int32_t)strlen(alias)) == 0) {
         char* proc_c_norm = gen_proc(n_proc);
-        procs = stkt_format("%s%s\n", procs, proc_c_norm);
-        decls = stkt_format("%s%s %s(%s);\n", decls, c_ret, n_proc.name, n_proc.params);
+        procs = stkt_format("%s%s\n", STKT_STR(procs), STKT_STR(proc_c_norm));
+        decls = stkt_format("%s%s %s(%s);\n", STKT_STR(decls), STKT_STR(c_ret), STKT_STR(n_proc.name), STKT_STR(n_proc.params));
     }
     }
         if (tok.kind != TokenKind_TokType && tok.kind != TokenKind_TokEnum && tok.kind != TokenKind_TokProc && tok.kind != TokenKind_TokSync) {
@@ -3266,7 +3398,7 @@ ProgramParts parse_program_defs(char* src, char* alias, stkt_slice_str synced_fi
         p = stmt.next_pos;
     }
     }
-        return (ProgramParts){types, decls, procs};
+        return (ProgramParts){types, decls, stkt_format("%s%s%s%s", STKT_STR(sub_procs), STKT_STR(defines), STKT_STR(procs), STKT_STR(undefs))};
 }
 
 char* parse_program(char* src) {
@@ -3295,35 +3427,35 @@ char* parse_program(char* src) {
         ProcNode n_proc = parse_proc(src, p);
         p = n_proc.next;
         char* proc_c = gen_proc(n_proc);
-        procs_str = stkt_format("%s%s\n", procs_str, proc_c);
+        procs_str = stkt_format("%s%s\n", STKT_STR(procs_str), STKT_STR(proc_c));
         char* c_ret = to_c_type(n_proc.ret_type);
-        decls_str = stkt_format("%s%s %s(%s);\n", decls_str, c_ret, n_proc.name, n_proc.params);
+        decls_str = stkt_format("%s%s %s(%s);\n", STKT_STR(decls_str), STKT_STR(c_ret), STKT_STR(n_proc.name), STKT_STR(n_proc.params));
     }
         if (tok.kind == TokenKind_TokType) {
         TypeDeclNode n_type = parse_typedecl(src, p);
         p = n_type.next;
         char* type_c = gen_typedecl(n_type);
-        types_str = stkt_format("%s%s\n", types_str, type_c);
+        types_str = stkt_format("%s%s\n", STKT_STR(types_str), STKT_STR(type_c));
     }
         if (tok.kind == TokenKind_TokEnum) {
         EnumNode n_enum = parse_enum(src, p);
         p = n_enum.next;
         char* enum_c = gen_enum(n_enum);
-        types_str = stkt_format("%s%s\n", types_str, enum_c);
+        types_str = stkt_format("%s%s\n", STKT_STR(types_str), STKT_STR(enum_c));
     }
         if (tok.kind == TokenKind_TokSync) {
         SyncNode n_sync = parse_sync(src, p);
         p = n_sync.next;
         char* mod_file = n_sync.module_path;
-        char* sync_key = stkt_format("%s:%s", n_sync.alias, mod_file);
+        char* sync_key = stkt_format("%s:%s", STKT_STR(n_sync.alias), STKT_STR(mod_file));
         if ((!is_already_sync(synced_files, sync_key))) {
         STKT_SLICE_APPEND(synced_files, sync_key);
-        char* mod_code = read_text(mod_file);
+        char* mod_code = read_module(mod_file);
         if (((int32_t)strlen(mod_code)) > 0) {
         ProgramParts sub = parse_program_defs(mod_code, n_sync.alias, synced_files);
-        types_str = stkt_format("%s%s\n", types_str, sub.types);
-        decls_str = stkt_format("%s%s\n", decls_str, sub.decls);
-        procs_str = stkt_format("%s%s\n", procs_str, sub.procs);
+        types_str = stkt_format("%s%s\n", STKT_STR(types_str), STKT_STR(sub.types));
+        decls_str = stkt_format("%s%s\n", STKT_STR(decls_str), STKT_STR(sub.decls));
+        procs_str = stkt_format("%s%s\n", STKT_STR(procs_str), STKT_STR(sub.procs));
     }
     }
     }
@@ -3333,11 +3465,20 @@ char* parse_program(char* src) {
         break;
     }
         p = stmt.next_pos;
-        main_str = stkt_format("%s%s\n", main_str, stmt.code);
+        main_str = stkt_format("%s%s\n", STKT_STR(main_str), STKT_STR(stmt.code));
     }
     }
-        char* full_defs = stkt_format("%s\n%s\n%s", types_str, decls_str, procs_str);
-        return gen_program(full_defs, main_str);
+        char* full_defs = stkt_format("%s\n%s\n%s", STKT_STR(types_str), STKT_STR(decls_str), STKT_STR(procs_str));
+        char* net_runtime = "";
+        int32_t k = 0;
+        while (k < STKT_SLICE_LEN(synced_files)) {
+        char* synced = synced_files.buf->data[k];
+        if (stkt_str_contains(synced, stdlib_path("http.stkt")) || stkt_str_contains(synced, stdlib_path("ws.stkt"))) {
+        net_runtime = read_module(stdlib_path("net_runtime.h"));
+    }
+        k = k + 1;
+    }
+        return gen_program(full_defs, main_str, net_runtime);
 }
 
 
@@ -3345,7 +3486,7 @@ int main(int argc, char** argv) {
     __stkt_argc = argc;
     __stkt_argv = argv;
     printf("%s\n", "========================================");
-    printf("%s\n", "=== Stkt Self-Hosted Compiler (v1.0) ===");
+    printf("%s\n", "=== Stkt Self-Hosted Compiler (v1.1) ===");
     printf("%s\n", "========================================");
     stkt_slice_str args = get_args();
     int32_t count = arg_count();
@@ -3373,18 +3514,35 @@ int main(int argc, char** argv) {
         source_file = args.buf->data[1];
     }
     }
+    if ((!file_exists(source_file))) {
+        printf("%s\n", stkt_format("Stkt error: %s not found", STKT_STR(source_file)));
+        stkt_exit(1);
+    }
     char* program_source = read_text(source_file);
     char* full_c = parse_program(program_source);
-    write_text("compiler/generated_output.c", full_c);
-    char* cmd = "";
-    if ((strcmp(mode, "build") == 0)) {
-        cmd = stkt_str_concat("cc -O3 compiler/generated_output.c -o ", output_bin);
-        system_cmd(cmd);
-    } else {
-        if ((strcmp(mode, "run") == 0)) {
-        cmd = "cc -O3 compiler/generated_output.c -o .stkt_tmp && ./.stkt_tmp; rm -f .stkt_tmp";
-        system_cmd(cmd);
+    bool in_repo = file_exists("compiler/main.stkt");
+    char* c_file = ".stkt_tmp.c";
+    if (in_repo) {
+        c_file = "compiler/generated_output.c";
     }
+    write_text(c_file, full_c);
+    if ((strcmp(mode, "run") == 0)) {
+        output_bin = ".stkt_tmp";
+    }
+    char* libs = " -lm";
+    char* marker = net_marker();
+    if ((strcmp(stkt_str_slice(full_c, 0, ((int32_t)strlen(marker))), marker) == 0)) {
+        libs = " -lm -lcurl";
+    }
+    int32_t cc_status = system_cmd(stkt_str_concat(stkt_str_concat(stkt_str_concat(stkt_str_concat("cc -O3 ", c_file), " -o "), output_bin), libs));
+    if ((!in_repo)) {
+        system_cmd(stkt_str_concat("rm -f ", c_file));
+    }
+    if (cc_status != 0) {
+        stkt_exit(1);
+    }
+    if ((strcmp(mode, "run") == 0)) {
+        system_cmd("./.stkt_tmp; rm -f .stkt_tmp");
     }
     return 0;
 }

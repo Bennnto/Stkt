@@ -341,6 +341,7 @@ io.write_text("output.txt", data)
 | `get_args` | `() -> [str]` | Slice of CLI arguments (index `0` is binary name). |
 | `get_env` | `(key: str) -> str` | Reads environment variable, or empty string if unset. |
 | `system_cmd` | `(cmd: str) -> i32` | Runs shell command via `system()`. |
+| `exe_dir` | `() -> str` | Directory containing the running executable. |
 
 ```stkt
 incl "os" as os
@@ -443,6 +444,63 @@ let elapsed = t.elapsed_ms(start)
 | `stringify_kv` | `(key: str, val_json: str) -> str` | Formats `"key": val_json`. |
 | `has_key` | `(json_str: str, key: str) -> bool` | Returns `true` if `key` exists in JSON object. |
 
+### `http` (HTTP Client)
+
+`http` and `ws` need [libcurl](https://curl.se/libcurl/) (preinstalled on macOS; `libcurl4-openssl-dev` on Debian/Ubuntu). Only programs that include them are linked with it. They are always used through a name: `incl "http"` means `incl "http" as http`.
+
+| Function | Signature | Description |
+| :--- | :--- | :--- |
+| `get` | `(url: str) -> i32` | Sends a GET request and returns a response handle. |
+| `post` | `(url: str, body: str, content_type: str) -> i32` | Sends a POST request and returns a response handle. |
+| `status` | `(res: i32) -> i32` | HTTP status code. |
+| `body` | `(res: i32) -> str` | Response body. Stays valid after `close`. |
+| `close` | `(res: i32) -> void` | Frees the response. |
+| `set_header` | `(name: str, value: str) -> bool` | Adds a header to every following request and WebSocket handshake. |
+| `clear_headers` | `() -> void` | Removes all headers added with `set_header`. |
+| `set_timeout` | `(ms: i32) -> void` | Time limit per request (default 30000). |
+| `error` | `() -> str` | Why the last network call failed, or `""`. |
+
+```stkt
+incl "http" as http
+
+let res: i32 = http.post("https://api.example.com/items", "{\"id\": 1}", "application/json").isok?("request failed")
+let status: i32 = http.status(res)
+let body: str = http.body(res)
+onscreen "{status}: {body}"
+http.close(res)
+```
+
+The error flag is set when no response arrives (connection, certificate or timeout problems). A 404 or 500 is a normal response: check `status`. Redirects are followed, and certificates are always verified. Headers from `set_header` go to every host you contact, so call `clear_headers` before talking to a different service.
+
+### `ws` (WebSocket Client)
+
+Needs a libcurl built with WebSocket support (official since 8.11); otherwise `connect` fails with an explanation in `error()`.
+
+| Function | Signature | Description |
+| :--- | :--- | :--- |
+| `connect` | `(url: str) -> i32` | Connects to a `ws://` or `wss://` URL and returns a socket handle. |
+| `send` | `(sock: i32, text: str) -> bool` | Sends a text message. |
+| `recv` | `(sock: i32, timeout_ms: i32) -> str` | Waits for the next message. Sets the error flag on timeout or disconnect. |
+| `is_open` | `(sock: i32) -> bool` | `false` once the connection is closed. |
+| `close` | `(sock: i32) -> void` | Closes the connection. |
+| `error` | `() -> str` | Why the last network call failed, or `""`. |
+
+```stkt
+incl "ws" as ws
+
+let sock: i32 = ws.connect("wss://example.com/live").isok?("cannot connect")
+let sent: bool = ws.send(sock, "hello")
+while ws.is_open(sock) {
+    let msg: str = ws.recv(sock, 5000).or("")
+    if len(msg) > 0 {
+        onscreen msg
+    }
+}
+ws.close(sock)
+```
+
+Both modules handle text only: strings end at the first zero byte, and a binary WebSocket message closes the connection with an error.
+
 ---
 
 ## 9. Debugging & Tooling
@@ -461,7 +519,7 @@ lldb ./app
 
 ### Intermediate C99 Inspection
 
-When building or running, the self-hosted compiler emits intermediate C code to `compiler/generated_output.c`. You can inspect this file directly to verify code generation:
+When building or running, the self-hosted compiler emits intermediate C code to `compiler/generated_output.c` when run from the root of this repository (elsewhere it uses a temporary file). You can inspect this file directly to verify code generation:
 
 ```bash
 stkt build main.stkt -o app

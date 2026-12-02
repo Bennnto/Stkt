@@ -103,7 +103,9 @@ class CodeGenerator:
         self.proc_lines = []
         self.seen_decls = set()
         self.functions = self.proc_lines
-        self.namespaces = {}
+        self.namespaces = {}  # alias -> {function: return type}
+        self.net_runtime = None  # path of net_runtime.h once http or ws is included
+        self.mangled = {}  # C names of the aliased module being generated
         self.lines = []
         self.lambda_count = 0
         self.scopes = []
@@ -260,6 +262,7 @@ class CodeGenerator:
         self.needs_io = False
         self.needs_os = False
         self.needs_time = False
+        self.net_runtime = None
 
         self.detect_features(ast)
 
@@ -314,7 +317,7 @@ class CodeGenerator:
             headers.extend(RUNTIME_SLICES)
         if self.needs_strings:
             headers.extend(RUNTIME_STRINGS)
-        if self.needs_error or self.needs_hmap:
+        if self.needs_error or self.needs_hmap or self.net_runtime:
             headers.extend(RUNTIME_ERROR)
         if self.needs_hmap:
             headers.extend(RUNTIME_HMAP)
@@ -324,6 +327,8 @@ class CodeGenerator:
             headers.extend(RUNTIME_OS)
         if self.needs_time:
             headers.extend(RUNTIME_TIME)
+        if self.net_runtime:
+            headers.append(self.net_runtime.read_text())
 
         full_code = headers + [""] + self.type_lines + [""] + self.forward_decl_lines + [""] + self.proc_lines + main_lines
         return "\n".join(full_code)
@@ -374,14 +379,8 @@ class CodeGenerator:
         elif isinstance(node, Typeaccess_Node):
             if node.ident in self.namespaces:
                 fn_name = node.target.ident if hasattr(node.target, "ident") else str(node.target)
-                if fn_name in ("get_str", "stringify_str", "stringify_kv", "stringify_bool", "stringify_i32", "dump_object", "read_text"):
-                    return "str"
-                elif fn_name in ("has_key", "has", "file_exists"):
-                    return "bool"
-                elif fn_name in ("get_int", "file_size"):
-                    return "i32"
-                elif fn_name in ("parse_object",):
-                    return "hmap[str:str]"
+                if fn_name in self.namespaces[node.ident]:
+                    return self.namespaces[node.ident][fn_name]
             obj_t = self.variable.get(node.ident, "")
             if obj_t in self.struct_fields:
                 f_name = node.target.ident if hasattr(node.target, 'ident') else str(node.target)
@@ -565,7 +564,7 @@ class CodeGenerator:
             arg_str = ", ".join(args)
             if node.ident in self.struct_names:
                 return f"({node.ident}){{{arg_str}}}"
-            return f"{node.ident}({arg_str})"
+            return f"{self.mangled.get(node.ident, node.ident)}({arg_str})"
 
         elif isinstance(node, Ternary_Node):
             cond = self.generate_expression(node.cond)
@@ -783,7 +782,7 @@ class CodeGenerator:
             self.emit("}")
 
     def gen_Procedure_Node(self, node: Procedure_Node):
-        ident = node.ident
+        ident = self.mangled.get(node.ident, node.ident)
         return_type = _norm_type_str(node.return_type)
         if return_type.startswith("hmap["):
             inner = return_type[5:-1]
@@ -1129,49 +1128,28 @@ class CodeGenerator:
         from lexicals import lexer
         module_ast = parser.parse(code, lexer=lexer)
         stmts = module_ast.statements if hasattr(module_ast, 'statements') else module_ast
-        alias = getattr(node, "alias", None)
+        net_runtime = module_path.with_name("net_runtime.h")
+        if module_path.name in ("http.stkt", "ws.stkt") and net_runtime.is_file():
+            self.net_runtime = net_runtime
+        exported = [s for s in stmts if isinstance(s, Procedure_Node) and getattr(s, "is_exported", False)]
+        prev_mangled = self.mangled
+        self.mangled = {}
         if alias:
-            self.namespaces[alias] = set()
+            # Functions of an aliased module are emitted as alias_name, so they
+            # cannot clash with C functions or with other modules
+            self.namespaces[alias] = {p.ident: _norm_type_str(p.return_type) for p in exported}
+            self.mangled = {p.ident: f"{alias}_{p.ident}" for p in exported}
         for stmt in stmts:
             if isinstance(stmt, Procedure_Node) and getattr(stmt, "is_exported", False):
                 self.gen_Procedure_Node(stmt)
                 self.lines.append("")
-                if alias:
-                    self.namespaces[alias].add(stmt.ident)
-                    # Emit alias wrapper: ret_c alias_ident(params) { return ident(args); }
-                    ret_type = stmt.return_type.type_name if hasattr(stmt.return_type, "type_name") else str(stmt.return_type)
-                    ret_type = _norm_type_str(stmt.return_type)
-                    if ret_type.startswith("hmap["):
-                        inner = ret_type[5:-1]
-                        parts = inner.split(":")
-                        ret_c = f"__stkt_map_{parts[0].strip()}_{parts[1].strip()}*"
-                    else:
-                        ret_c = C_TYPEMAP.get(ret_type, ret_type)
-                    p_decls = []
-                    p_args = []
-                    for p in stmt.param:
-                        p_t = _norm_type_str(p.type_name)
-                        if p_t.startswith("hmap["):
-                            inner = p_t[5:-1]
-                            parts = inner.split(":")
-                            p_c = f"__stkt_map_{parts[0].strip()}_{parts[1].strip()}*"
-                        elif p_t.startswith("[") and p_t.endswith("]"):
-                            p_c = f"stkt_slice_{p_t[1:-1]}"
-                        else:
-                            p_c = C_TYPEMAP.get(p_t, p_t)
-                        p_decls.append(f"{p_c} {p.ident}")
-                        p_args.append(p.ident)
-                    decl_str = ", ".join(p_decls) if p_decls else "void"
-                    call_str = ", ".join(p_args)
-                    call_stmt = f"{stmt.ident}({call_str});" if ret_c == "void" else f"return {stmt.ident}({call_str});"
-                    self.emit(f"static inline {ret_c} {alias}_{stmt.ident}({decl_str}) {{ {call_stmt} }}")
-                    self.lines.append("")
             elif isinstance(stmt, Typedecl_Node):
                 self.gen_Typedecl_Node(stmt)
                 self.lines.append("")
             elif isinstance(stmt, Enum_Node):
                 self.gen_Enum_Node(stmt)
                 self.lines.append("")
+        self.mangled = prev_mangled
 
     def gen_Forin_Node(self, node):
         ident = node.ident

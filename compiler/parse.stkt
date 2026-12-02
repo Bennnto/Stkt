@@ -23,6 +23,30 @@ export fn is_already_sync: bool(synced: [str], file: str) {
     }
     return false
 }
+// Path of a standard library file: in the repo when run from its root, else
+// next to the compiler (bin/../src/stdlib) or installed (bin/../share/stkt).
+export fn stdlib_path: str(file: str) {
+    let local: str = "src/stdlib/" + file
+    if file_exists(local) {
+        return local
+    }
+    let dir: str = exe_dir()
+    let repo: str = dir + "/../src/stdlib/" + file
+    if file_exists(repo) {
+        return repo
+    }
+    return dir + "/../share/stkt/stdlib/" + file
+}
+
+// Source text of a module; a missing module stops the compiler.
+export fn read_module: str(path: str) {
+    if !file_exists(path) {
+        onscreen "Stkt error: module not found: {path}"
+        stkt_exit(1)
+    }
+    return read_text(path)
+}
+
 export fn clean_module_path : str(raw: str) {
     let s: str = raw
     if len(s) >= 2 && s[0] == '"' {
@@ -30,8 +54,8 @@ export fn clean_module_path : str(raw: str) {
         s = s[1..last_idx]
     }
     if !s.contains(".stkt") {
-        if s == "string" || s == "collections" || s == "algo" || s == "set" || s == "time" || s == "json" || s == "queue" || s == "stackt" || s == "io" || s == "os" || s == "math" || s == "memory" || s == "arena" {
-            return "src/stdlib/{s}.stkt"
+        if s == "string" || s == "collections" || s == "algo" || s == "set" || s == "time" || s == "json" || s == "queue" || s == "stackt" || s == "io" || s == "os" || s == "math" || s == "memory" || s == "arena" || s == "http" || s == "ws" {
+            return stdlib_path(s + ".stkt")
         }
         return "{s}.stkt"
      }
@@ -83,7 +107,8 @@ export fn find_var_type: str(src: str, name: str) {
         let f_qlen: i32 = len(f_query)
         let fi: i32 = 0
         while fi <= n - f_qlen {
-            if src[fi..fi + f_qlen] == f_query {
+            // Compare the first char before slicing: slicing copies and is O(len(src))
+            if src[fi] == f_query[0] && src[fi..fi + f_qlen] == f_query {
                 let f_start: i32 = fi + f_qlen
                 while f_start < n && (src[f_start] == ' ' || src[f_start] == '\t') {
                     f_start = f_start + 1
@@ -104,11 +129,11 @@ export fn find_var_type: str(src: str, name: str) {
         let is_const: bool = false
         let is_param: bool = false
         let kw_end: i32 = 0
-        if i + 4 <= n && src[i..i+4] == "let " {
+        if src[i] == 'l' && i + 4 <= n && src[i..i+4] == "let " {
             is_let = true
             kw_end = i + 4
         }
-        if i + 6 <= n && src[i..i+6] == "const " {
+        if src[i] == 'c' && i + 6 <= n && src[i..i+6] == "const " {
             is_const = true
             kw_end = i + 6
         }
@@ -122,7 +147,7 @@ export fn find_var_type: str(src: str, name: str) {
         }
         if is_let || is_const || is_param {
             let name_start: i32 = kw_end
-            if name_start + vn <= n {
+            if name_start + vn <= n && src[name_start] == name[0] {
                 let candidate: str = src[name_start..name_start + vn]
                 if candidate == name {
                     let after_name: i32 = name_start + vn
@@ -163,6 +188,12 @@ export fn parse_sync: SyncNode(src: str, start: i32) {
         let tok_alias: Token = next_token(src, p)
         alias = tok_alias.text
         p = tok_alias.next_pos
+    }
+    // http and ws export names such as close and send that clash with C and with
+    // each other, so they are always namespaced
+    if len(alias) == 0 && (tok_path.text == "\"http\"" || tok_path.text == "\"ws\"") {
+        let quoted: str = tok_path.text
+        alias = quoted[1..(len(quoted) - 1)]
     }
     return SyncNode(clean_path, alias, p)
 }
@@ -243,15 +274,19 @@ export fn is_valid_interp_var: bool(var_expr: str) {
     if vn == 0 {
         return false
     }
+    let has_operand: bool = false
     let k: i32 = 0
     while k < vn {
         let ch: char = var_expr[k]
-        if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.') {
+        if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == ' ' || ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '(' || ch == ')') {
             return false
+        }
+        if is_alpha(ch) || is_digit(ch) {
+            has_operand = true
         }
         k = k + 1
     }
-    return true
+    return has_operand
 }
 
 export fn parse_interpolated_str: ParseResult(s_val: str, next_p: i32) {
@@ -272,12 +307,17 @@ export fn parse_interpolated_str: ParseResult(s_val: str, next_p: i32) {
             if j < n && s_val[j] == '}' {
                 let var_expr: str = s_val[(i + 1)..j]
                 if is_valid_interp_var(var_expr) {
+                    let c_arg: str = "STKT_STR({var_expr})"
+                    if var_expr == "true" || var_expr == "false" {
+                        // In C these are plain ints
+                        c_arg = "\"" + var_expr + "\""
+                    }
                     fmt_str = "{fmt_str}%s"
                     if has_arg {
-                        arg_str = "{arg_str}, {var_expr}"
+                        arg_str = "{arg_str}, {c_arg}"
                     }
                     if !has_arg {
-                        arg_str = var_expr
+                        arg_str = c_arg
                         has_arg = true
                     }
                     i = j + 1
@@ -464,7 +504,10 @@ export fn parse_primary: ParseResult(src: str, start: i32) {
             }
             p = lambda_peek.next_pos
         }
-        return ParseResult("__lambda_0", p)
+        // The position just after `L` identifies the lambda; extract_lambdas
+        // names the definition the same way.
+        let lam_pos: i32 = tok_primary.next_pos
+        return ParseResult("__lambda_{lam_pos}", p)
     }
     // Array literal: [1, 2, 3] -> {1, 2, 3}
     if tok_primary.kind == TokenKind.TokLBracket {
@@ -544,15 +587,31 @@ export fn parse_primary: ParseResult(src: str, start: i32) {
         return ParseResult(grp_text, grp_p)
     }
 
-    // Onkey : onkey: <type>
+    // Keyboard input: onkey: <type>, onkey(<type>) or onkey(<prompt>, <type>).
+    // scan is another spelling of onkey.
     if tok_primary.kind == TokenKind.TokOnkey {
         p = tok_primary.next_pos
         let tok_scan: Token = next_token(src, p)
         p = tok_scan.next_pos
+        let prompt: str = ""
         let tok_type: Token = next_token(src, p)
+        if tok_scan.kind == TokenKind.TokLParen && !is_primitive_type(tok_type.text) {
+            let prompt_res: ParseResult = parse_ternary(src, p)
+            prompt = prompt_res.text
+            let tok_comma: Token = next_token(src, prompt_res.next_pos)
+            tok_type = next_token(src, tok_comma.next_pos)
+        }
         p = tok_type.next_pos
+        if tok_scan.kind == TokenKind.TokLParen {
+            let tok_scan_rp: Token = next_token(src, p)
+            p = tok_scan_rp.next_pos
+        }
         let node_scan: ScanNode = ScanNode(tok_type.text, p)
-        return ParseResult(gen_scan(node_scan), p)
+        let scan_code: str = gen_scan(node_scan)
+        if len(prompt) > 0 {
+            scan_code = "(printf(\"%s\", {prompt}), fflush(stdout), {scan_code})"
+        }
+        return ParseResult(scan_code, p)
     }
 
     if tok_primary.kind == TokenKind.TokIdent {
@@ -1019,8 +1078,11 @@ export fn parse_let: LetNode(src: str, start: i32) {
             type_name = "{tok_t.text}[{cap}]"
         }
 
-        // Consume '='
+        // Consume '=' (absent in a declaration without an initializer)
         let tok_eq: Token = next_token(src, p)
+        if tok_eq.kind != TokenKind.TokAssign {
+            return LetNode(tok_ident.text, type_name, "", p)
+        }
         p = tok_eq.next_pos
     }
 
@@ -1039,6 +1101,10 @@ export fn parse_let: LetNode(src: str, start: i32) {
         }
         if str_val == "true" || str_val == "false" {
             type_name = "bool"
+        }
+        // Anything else that is not an integer literal takes the type of its value
+        if type_name == "i32" && len(str_val) > 0 && (!is_digit(str_val[0]) || str_val.contains(".")) {
+            type_name = "__auto_type"
         }
     }
 
@@ -1251,6 +1317,26 @@ export fn collect_until_semi: ParseResult(src: str, start: i32) {
         p = tok.next_pos
     }
     return ParseResult(text, p)
+}
+
+// C-style for initializer: either an assignment to an existing variable, or a
+// declaration scoped to the loop: let i: i32 = 0. The ';' is consumed.
+export fn parse_for_init: ParseResult(src: str, start: i32) {
+    let tok_let: Token = next_token(src, start)
+    if tok_let.kind != TokenKind.TokLet {
+        return collect_until_semi(src, start)
+    }
+    let tok_name: Token = next_token(src, tok_let.next_pos)
+    let p: i32 = tok_name.next_pos
+    let c_type: str = "int32_t"
+    let tok_colon: Token = next_token(src, p)
+    if tok_colon.kind == TokenKind.TokColon {
+        let tok_type: Token = next_token(src, tok_colon.next_pos)
+        c_type = to_c_type(tok_type.text)
+        p = tok_type.next_pos
+    }
+    let rest: ParseResult = collect_until_semi(src, p)
+    return ParseResult("{c_type} {tok_name.text} {rest.text}", rest.next_pos)
 }
 
 // Collect tokens into a string until '{' or ')' is reached (terminator is NOT consumed).
@@ -1631,7 +1717,7 @@ export fn parse_stmt: StmtResult(src: str, start: i32) {
         }
 
         // Collect init expression up to the first ';'
-        let init_res: ParseResult = collect_until_semi(src, p)
+        let init_res: ParseResult = parse_for_init(src, p)
         p = init_res.next_pos
         let init_str: str = init_res.text
 
@@ -1891,7 +1977,6 @@ export fn parse_proc: ProcNode(src: str, start: i32) {
 export fn extract_lambdas: str(src: str) {
     let p: i32 = 0
     let out: str = ""
-    let l_id: str = "0"
     while true {
         let tok: Token = next_token(src, p)
         if tok.kind == TokenKind.TokEof {
@@ -1903,7 +1988,6 @@ export fn extract_lambdas: str(src: str) {
             p = tok_col.next_pos
             let ret_t: Token = next_token(src, p)
             p = ret_t.next_pos
-            let c_ret: str = to_c_type(ret_t.text)
 
             let tok_lp: Token = next_token(src, p)
             p = tok_lp.next_pos
@@ -1957,6 +2041,8 @@ export fn extract_lambdas: str(src: str) {
                 body_str = "{body_str}    {lam_stmt.code}\n"
             }
 
+            let lam_pos: i32 = tok.next_pos
+            let l_id: str = "{lam_pos}"
             let node_lam: LambdaNode = LambdaNode(l_id, ret_t.text, params_str, body_str, p)
             let def_code: str = gen_lambda(node_lam)
             out = "{out}{def_code}\n"
@@ -1973,6 +2059,11 @@ export fn parse_program_defs: ProgramParts(src: str, alias: str, synced_files: [
     let types: str = ""
     let decls: str = ""
     let procs: str = extract_lambdas(src)
+    let sub_procs: str = ""
+    // Functions of an aliased module are emitted as alias_name, while its bodies
+    // call them by their plain names: map one to the other around its code only.
+    let defines: str = ""
+    let undefs: str = ""
     while true {
         let tok: Token = next_token(src, p)
         if tok.kind == TokenKind.TokEof {
@@ -2005,12 +2096,12 @@ export fn parse_program_defs: ProgramParts(src: str, alias: str, synced_files: [
             let sync_key: str = "{n_sync.alias}:{mod_file}"
             if !is_already_sync(synced_files, sync_key) {
                 append(synced_files, sync_key)
-                let mod_code: str = read_text(mod_file)
+                let mod_code: str = read_module(mod_file)
                 if len(mod_code) > 0 {
                     let sub: ProgramParts = parse_program_defs(mod_code, n_sync.alias, synced_files)
                     types = "{types}{sub.types}\n"
                     decls = "{decls}{sub.decls}\n"
-                    procs = "{procs}{sub.procs}\n"
+                    sub_procs = "{sub_procs}{sub.procs}\n"
                 }
             }
         }
@@ -2021,6 +2112,8 @@ export fn parse_program_defs: ProgramParts(src: str, alias: str, synced_files: [
             if len(alias) > 0 {
                 let proc_c_alias: str = gen_aliased_proc(n_proc, alias)
                 procs = "{procs}{proc_c_alias}\n"
+                defines = "{defines}#define {n_proc.name}(...) {alias}_{n_proc.name}(__VA_ARGS__)\n"
+                undefs = "{undefs}#undef {n_proc.name}\n"
                 decls = "{decls}{c_ret} {alias}_{n_proc.name}({n_proc.params});\n"
             }
             if len(alias) == 0 {
@@ -2037,7 +2130,7 @@ export fn parse_program_defs: ProgramParts(src: str, alias: str, synced_files: [
             p = stmt.next_pos
         }
     }
-    return ProgramParts(types, decls, procs)
+    return ProgramParts(types, decls, "{sub_procs}{defines}{procs}{undefs}")
 }
 
 export fn parse_program: str(src: str) {
@@ -2089,7 +2182,7 @@ export fn parse_program: str(src: str) {
             if !is_already_sync(synced_files, sync_key) {
                 append(synced_files, sync_key)
 
-                let mod_code: str = read_text(mod_file)
+                let mod_code: str = read_module(mod_file)
                 if len(mod_code) > 0 {
                     let sub: ProgramParts = parse_program_defs(mod_code, n_sync.alias, synced_files)
                     types_str = "{types_str}{sub.types}\n"
@@ -2108,5 +2201,14 @@ export fn parse_program: str(src: str) {
         }
     }
     let full_defs: str = "{types_str}\n{decls_str}\n{procs_str}"
-    return gen_program(full_defs, main_str)
+    let net_runtime: str = ""
+    let k: i32 = 0
+    while k < len(synced_files) {
+        let synced: str = synced_files[k]
+        if synced.contains(stdlib_path("http.stkt")) || synced.contains(stdlib_path("ws.stkt")) {
+            net_runtime = read_module(stdlib_path("net_runtime.h"))
+        }
+        k = k + 1
+    }
+    return gen_program(full_defs, main_str, net_runtime)
 }

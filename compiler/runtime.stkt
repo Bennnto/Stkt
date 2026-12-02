@@ -5,6 +5,7 @@
 
 export fn get_runtime_headers: str() {
     let out: str = ""
+    out = out + "#define _GNU_SOURCE\n"
     out = out + "#include <stdio.h>\n"
     out = out + "#include <stdlib.h>\n"
     out = out + "#include <stdint.h>\n"
@@ -36,6 +37,14 @@ export fn get_runtime_core: str() {
     out = out + "static inline __attribute__((unused)) void stkt_arena_reset(int64_t handle) { __stkt_arena* a = (__stkt_arena*)(uintptr_t)handle; if (!a) return; __stkt_arena_chunk* c = a->current; while (c) { c->offset = 0; c = c->next; } }\n"
     out = out + "static inline __attribute__((unused)) void stkt_arena_destroy(int64_t handle) { __stkt_arena* a = (__stkt_arena*)(uintptr_t)handle; if (!a) return; __stkt_arena_chunk* c = a->current; while (c) { __stkt_arena_chunk* next = c->next; if (c->memory) free(c->memory); free(c); c = next; } free(a); }\n"
     out = out + "static inline __attribute__((unused)) char* stkt_format(const char* fmt, ...) { va_list args, args2; va_start(args, fmt); va_copy(args2, args); int len = vsnprintf(NULL, 0, fmt, args); va_end(args); if (len < 0) { va_end(args2); return \"\"; } char* b = (char*)malloc((size_t)len + 1); if (!b) { va_end(args2); return \"\"; } vsnprintf(b, (size_t)len + 1, fmt, args2); va_end(args2); return b; }\n"
+    // STKT_STR(x): any printable value as a string, chosen by its C type
+    out = out + "static inline __attribute__((unused)) char* __stkt_s_str(const char* s) { return (char*)(s ? s : \"\"); }\n"
+    out = out + "static inline __attribute__((unused)) char* __stkt_s_int(long long v) { return stkt_format(\"%lld\", v); }\n"
+    out = out + "static inline __attribute__((unused)) char* __stkt_s_uint(unsigned long long v) { return stkt_format(\"%llu\", v); }\n"
+    out = out + "static inline __attribute__((unused)) char* __stkt_s_dbl(double v) { return stkt_format(\"%f\", v); }\n"
+    out = out + "static inline __attribute__((unused)) char* __stkt_s_char(char v) { return stkt_format(\"%c\", v); }\n"
+    out = out + "static inline __attribute__((unused)) char* __stkt_s_bool(bool v) { return (char*)(v ? \"true\" : \"false\"); }\n"
+    out = out + "#define STKT_STR(x) _Generic((x), char*: __stkt_s_str, const char*: __stkt_s_str, bool: __stkt_s_bool, char: __stkt_s_char, float: __stkt_s_dbl, double: __stkt_s_dbl, unsigned char: __stkt_s_uint, unsigned short: __stkt_s_uint, unsigned int: __stkt_s_uint, unsigned long: __stkt_s_uint, unsigned long long: __stkt_s_uint, default: __stkt_s_int)(x)\n"
     return out
 }
 
@@ -108,6 +117,13 @@ export fn get_runtime_os: str() {
     out = out + "static inline __attribute__((unused)) stkt_slice_str stkt_get_args() { stkt_slice_str args; STKT_SLICE_INIT(args); for (int i = 0; i < __stkt_argc; i++) { STKT_SLICE_APPEND(args, __stkt_argv[i]); } return args; }\n"
     out = out + "static inline __attribute__((unused)) char* stkt_get_env(const char* key) { if (!key) return \"\"; char* v = getenv(key); return v ? v : (char*)\"\"; }\n"
     out = out + "static inline __attribute__((unused)) int32_t stkt_system(const char* cmd) { if (!cmd) return -1; return system(cmd); }\n"
+    out = out + "#if defined(__APPLE__)\n"
+    out = out + "extern int _NSGetExecutablePath(char* buf, uint32_t* size);\n"
+    out = out + "static inline __attribute__((unused)) char* __stkt_exe_path() { char buf[4096]; uint32_t size = sizeof(buf); return _NSGetExecutablePath(buf, &size) == 0 ? realpath(buf, NULL) : NULL; }\n"
+    out = out + "#else\n"
+    out = out + "static inline __attribute__((unused)) char* __stkt_exe_path() { return realpath(\"/proc/self/exe\", NULL); }\n"
+    out = out + "#endif\n"
+    out = out + "static inline __attribute__((unused)) char* stkt_exe_dir() { char* path = __stkt_exe_path(); if (!path) return \"\"; char* slash = strrchr(path, '/'); if (slash) *slash = 0; return path; }\n"
     return out
 }
 

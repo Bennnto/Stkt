@@ -8,7 +8,7 @@ incl "os"
 incl "compiler/parse.stkt"
 
 onscreen "========================================"
-onscreen "=== Stkt Self-Hosted Compiler (v1.0) ==="
+onscreen "=== Stkt Self-Hosted Compiler (v1.1) ==="
 onscreen "========================================"
 
 let args: [str] = get_args()
@@ -38,14 +38,36 @@ if args[1] == "run" {
     source_file = args[1]
 }
 
+if !file_exists(source_file) {
+    onscreen "Stkt error: {source_file} not found"
+    stkt_exit(1)
+}
 let program_source: str = read_text(source_file)
 let full_c: str = parse_program(program_source)
-write_text("compiler/generated_output.c", full_c)
-let cmd: str = ""
-if mode == "build" {
-    cmd = "cc -O3 compiler/generated_output.c -o " + output_bin
-    system_cmd(cmd)
-} else if mode == "run" {
-    cmd = "cc -O3 compiler/generated_output.c -o .stkt_tmp && ./.stkt_tmp; rm -f .stkt_tmp"
-    system_cmd(cmd)
+
+// Inside the repo the generated C is kept for inspection and bootstrapping
+let in_repo: bool = file_exists("compiler/main.stkt")
+let c_file: str = ".stkt_tmp.c"
+if in_repo {
+    c_file = "compiler/generated_output.c"
+}
+write_text(c_file, full_c)
+
+if mode == "run" {
+    output_bin = ".stkt_tmp"
+}
+let libs: str = " -lm"
+let marker: str = net_marker()
+if full_c[0..len(marker)] == marker {
+    libs = " -lm -lcurl"
+}
+let cc_status: i32 = system_cmd("cc -O3 " + c_file + " -o " + output_bin + libs)
+if !in_repo {
+    system_cmd("rm -f " + c_file)
+}
+if cc_status != 0 {
+    stkt_exit(1)
+}
+if mode == "run" {
+    system_cmd("./.stkt_tmp; rm -f .stkt_tmp")
 }

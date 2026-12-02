@@ -5,6 +5,7 @@ and eliminate unused runtime bloat from generated code.
 """
 
 RUNTIME_CORE = [
+    "#define _GNU_SOURCE",  # Needed for strdup and other POSIX extensions
     "#include <stdio.h>",
     "#include <stdlib.h>",
     "#include <stdint.h>",
@@ -315,6 +316,23 @@ RUNTIME_OS = [
     "static inline __attribute__((unused)) int32_t stkt_system(const char* cmd) {",
     "    if (!cmd) return -1;",
     "    return (int32_t)system(cmd);",
+    "}",
+    "/* Directory of the running executable, with symlinks resolved */",
+    "#if defined(__APPLE__)",
+    "extern int _NSGetExecutablePath(char* buf, uint32_t* size);",
+    "#endif",
+    "static inline __attribute__((unused)) char* stkt_exe_dir() {",
+    "    char* path = NULL;",
+    "#if defined(__APPLE__)",
+    "    char buf[4096]; uint32_t size = sizeof(buf);",
+    "    if (_NSGetExecutablePath(buf, &size) == 0) path = realpath(buf, NULL);",
+    "#else",
+    "    path = realpath(\"/proc/self/exe\", NULL);",
+    "#endif",
+    "    if (!path) return \"\";",
+    "    char* slash = strrchr(path, '/');",
+    "    if (slash) *slash = 0;",
+    "    return path;",
     "}",
 ]
 

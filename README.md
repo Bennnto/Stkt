@@ -2,7 +2,7 @@
 
 ## Table of contents
 - [General Information](#general-information)
-- [key Functions](key-functions)
+- [key Functions](#key-functions)
 - [Command and Installation](#command-and-installation)
 - [Full Documentation](#full-documentation)
 
@@ -15,7 +15,7 @@ ____
 ### Key Functions
 - **Functional Programming**: First-class named functions (`fn`) and anonymous lambdas (`L`), with clean module export (`export fn`) and namespaced imports (`incl "..." as ...`).
 - **String Interpolation**: Seamless `{expression}` variable interpolation inside print statements (`onscreen "Hello, {name}!"`) and dynamic string expressions.
-- **Standard Library**: Modular built-in libraries with zero external dependencies—including `time`, `os`, `io`, `string`, `math`, `collections`, `algo`, and `json`.
+- **Standard Library**: Modular built-in libraries with zero external dependencies—including `time`, `os`, `io`, `string`, `math`, `collections`, `algo`, and `json`. The optional `http` (GET/POST) and `ws` (WebSocket) clients use libcurl.
 - **Active Error Handling**: Expressive, zero-overhead error propagation without heavy exception tables using `.isok?("panic message")` for assertions and `.or(fallback_val)` for safe defaults.
 - **Memory Management**: Dual-tier memory support: stack-allocated fixed strings (`str[N]`) and fast region-based arena allocation (`create_mem`, `mem_reset`, `mem_destroy`) for zero-fragmentation workloads.
 - **Built-in Data Structures**: Native dynamic slices (`[T]`), open-chaining hash maps (`hmap[K: V]`), custom compound `struct`/`type`, and standard library collections (`queue`, `stackt`, `set`).
@@ -61,6 +61,8 @@ stkt build hello.stkt -o my_app
 stkt --help
 ```
 
-### Documentation
-For more detail about syntax and how to use and standard libraries see in 
-[Documentation](./DOCUMENTATION.md)
+____
+
+### Full Documentation
+
+For the complete technical specification and standard library API manual, see [DOCUMENTATION.md](https://github.com/Bennnto/Stkt/blob/main/DOCUMENTATION.md).

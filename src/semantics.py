@@ -77,9 +77,10 @@ def resolve_module_path(raw_name: str) -> Path:
     if p_with_ext.exists() and p_with_ext.is_file():
         return p_with_ext
 
-    stdlib_p = Path("src/stdlib") / p_with_ext.name
-    if stdlib_p.exists() and stdlib_p.is_file():
-        return stdlib_p
+    for stdlib_dir in (Path("src/stdlib"), Path(__file__).resolve().parent / "stdlib"):
+        stdlib_p = stdlib_dir / p_with_ext.name
+        if stdlib_p.is_file():
+            return stdlib_p
     return p
 
 class SemanticError(Exception):
@@ -104,6 +105,7 @@ class SemanticAnalyze:
         self.environment.define(Symbol(ident="stkt_get_args", type_name="[str]", param_type=[], is_exported=True))
         self.environment.define(Symbol(ident="stkt_get_env", type_name="str", param_type=["str"], is_exported=True))
         self.environment.define(Symbol(ident="stkt_system", type_name="i32", param_type=["str"], is_exported=True))
+        self.environment.define(Symbol(ident="stkt_exe_dir", type_name="str", param_type=[], is_exported=True))
         self.environment.define(Symbol(ident="stkt_exit", type_name="void", param_type=["i32"], is_exported=True))
         self.environment.define(Symbol(ident="__stkt_set_err", type_name="void", param_type=[], is_exported=True))
         self.environment.define(Symbol(ident="__stkt_clear_err", type_name="void", param_type=[], is_exported=True))
@@ -111,6 +113,24 @@ class SemanticAnalyze:
         self.environment.define(Symbol(ident="stkt_time_now_ms", type_name="i64", param_type=[], is_exported=True))
         self.environment.define(Symbol(ident="stkt_time_now_us", type_name="i64", param_type=[], is_exported=True))
         self.environment.define(Symbol(ident="stkt_time_sleep_ms", type_name="void", param_type=["i32"], is_exported=True))
+        # Builtin network primitives (src/stdlib/net_runtime.h)
+        for ident, type_name, param_type in (
+            ("stkt_http_get", "i32", ["str"]),
+            ("stkt_http_post", "i32", ["str", "str", "str"]),
+            ("stkt_http_status", "i32", ["i32"]),
+            ("stkt_http_body", "str", ["i32"]),
+            ("stkt_http_close", "void", ["i32"]),
+            ("stkt_net_set_header", "bool", ["str", "str"]),
+            ("stkt_net_clear_headers", "void", []),
+            ("stkt_net_set_timeout", "void", ["i32"]),
+            ("stkt_net_error", "str", []),
+            ("stkt_ws_connect", "i32", ["str"]),
+            ("stkt_ws_send", "bool", ["i32", "str"]),
+            ("stkt_ws_recv", "str", ["i32", "i32"]),
+            ("stkt_ws_is_open", "bool", ["i32"]),
+            ("stkt_ws_close", "void", ["i32"]),
+        ):
+            self.environment.define(Symbol(ident=ident, type_name=type_name, param_type=param_type, is_exported=True))
         # Builtin Memory Arena primitives
         self.environment.define(Symbol(ident="stkt_arena_create", type_name="i64", param_type=["i32"], is_exported=True))
         self.environment.define(Symbol(ident="stkt_arena_alloc_str", type_name="str", param_type=["i64", "str"], is_exported=True))

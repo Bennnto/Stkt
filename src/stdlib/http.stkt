@@ -1,0 +1,49 @@
+// ======================================================
+// Stkt Standard Library: HTTP client (http.stkt)
+// Needs libcurl. Always used through a name: http.get(...)
+// ======================================================
+
+// Send a GET request. Returns a response handle, or 0 with the error flag set
+// if no response arrived. A 404 or 500 is a response, not an error.
+export fn get: i32(url: str) {
+    return stkt_http_get(url)
+}
+
+// Send a POST request with a text body, e.g. content_type "application/json"
+export fn post: i32(url: str, body: str, content_type: str) {
+    return stkt_http_post(url, body, content_type)
+}
+
+// HTTP status code of a response
+export fn status: i32(res: i32) {
+    return stkt_http_status(res)
+}
+
+// Response body as text (cut at the first NUL byte)
+export fn body: str(res: i32) {
+    return stkt_http_body(res)
+}
+
+// Free a response. Strings returned by body() stay valid.
+export fn close: void(res: i32) {
+    stkt_http_close(res)
+}
+
+// Add a header to every following request, including ws.connect
+export fn set_header: bool(name: str, value: str) {
+    return stkt_net_set_header(name, value)
+}
+
+export fn clear_headers: void() {
+    stkt_net_clear_headers()
+}
+
+// Time limit for a whole request in milliseconds (default 30000)
+export fn set_timeout: void(ms: i32) {
+    stkt_net_set_timeout(ms)
+}
+
+// Why the last network call failed, or "" if it succeeded
+export fn error: str() {
+    return stkt_net_error()
+}

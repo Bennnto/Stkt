@@ -1,3 +1,12 @@
-let x: Areana = create_arena(100)
-let a1: i32 = arena_alloc(x, 20)
-onscreen a1
+incl "memory"
+
+let arena: Arena = create_mem(16)
+let a: str = mem_alloc_str(arena, "first")
+let b: str = mem_alloc_str(arena, "longer than the sixteen byte chunk")
+onscreen a
+onscreen b
+
+mem_reset(arena)
+let c: str = mem_alloc_str(arena, "after reset")
+onscreen c
+mem_destroy(arena)

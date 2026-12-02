@@ -25,6 +25,10 @@ echo "===> Compiling native Stkt compiler using $CC..."
 $CC -O3 bootstrap/stkt.c -o "$BINDIR/stkt"
 codesign -s - -f "$BINDIR/stkt" 2>/dev/null || true
 
+# The compiler looks for its standard library next to its own bin directory
+mkdir -p "$PREFIX/share/stkt/stdlib"
+cp src/stdlib/* "$PREFIX/share/stkt/stdlib/"
+
 echo "✅ Stkt installed successfully to $BINDIR/stkt"
 echo ""
 echo "Verify installation with:"

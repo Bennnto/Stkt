@@ -16,6 +16,11 @@ export fn get_env: str(key: str){
 
 }
 
+// Directory containing the running executable, or "" if unknown
+export fn exe_dir: str() {
+    return stkt_exe_dir()
+}
+
 export fn system_cmd: i32(cmd: str) {
     return stkt_system(cmd)
 }

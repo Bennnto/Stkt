@@ -32,7 +32,7 @@ export fn detect_features: RuntimeFeatures(code: str) {
     let f_error: bool = code.contains("__stkt_") || code.contains("isok?") || code.contains(".or(") || f_hmap
     let f_slices: bool = code.contains("stkt_slice_") || code.contains("STKT_SLICE_") || code.contains("append(") || code.contains("pop(") || code.contains("len(") || f_hmap || f_strings
     let f_io: bool = code.contains("stkt_file_") || code.contains("file_exists") || code.contains("read_text") || code.contains("write_text") || code.contains("append_text") || code.contains("file_size")
-    let f_os: bool = code.contains("stkt_args_") || code.contains("stkt_get_args") || code.contains("stkt_get_env") || code.contains("arg_count") || code.contains("get_args")
+    let f_os: bool = code.contains("stkt_args_") || code.contains("stkt_get_args") || code.contains("stkt_get_env") || code.contains("arg_count") || code.contains("stkt_exe_dir") || code.contains("exe_dir") || code.contains("get_args")
     let f_time: bool = code.contains("stkt_time_") || code.contains("time_now") || code.contains("time_sleep")
 
     return RuntimeFeatures(f_slices, f_strings, f_hmap, f_io, f_os, f_error, f_time)
@@ -54,6 +54,10 @@ export fn gen_let: str(node: LetNode) {
         return "    char {id}[] = {val};"
     }
     let c_t: str = to_c_type(t)
+    // Declaration without an initializer: let x: type
+    if len(val) == 0 {
+        return "    {c_t} {id};"
+    }
     return "    {c_t} {id} = {val};"
 }
 
@@ -86,6 +90,11 @@ export fn gen_while: str(node: WhileNode) {
 export fn gen_print: str(node: PrintNode) {
     let val: str = node.val
     let t: str = node.type_name
+
+    // Interpolated strings are always char*, whatever their arguments are
+    if len(val) >= 12 && val[0..12] == "stkt_format(" {
+        return "    printf(\"%s\\n\", {val});"
+    }
 
     // Type-based dispatch: use inferred type from declaration when available
     if t == "bool" {
@@ -133,8 +142,8 @@ export fn gen_print: str(node: PrintNode) {
         return "    printf(\"%f\\n\", {val});"
     }
 
-    // Default: integers and unrecognised variables
-    return "    printf(\"%d\\n\", {val});"
+    // Default: the C compiler knows the type even when this one does not
+    return "    printf(\"%s\\n\", STKT_STR({val}));"
 }
 
 // Modular Statement Generator: return
@@ -271,7 +280,7 @@ export fn gen_lambda: str(node: LambdaNode) {
 
 export fn gen_case: str(node: CaseNode) {
     let b: str = node.body
-    if node.is_default {
+    if node.is_default || node.target == "_" {
         return "        default: {\n{b}            break;\n        }\n"
     }
     let t: str = node.target
@@ -319,7 +328,7 @@ export fn is_enum_name: bool(src: str, name: str) {
 }
 
 export fn is_module_name: bool(src: str, name: str) {
-    if name == "math" || name == "io" || name == "time" || name == "os" || name == "json" || name == "string" || name == "collections" || name == "algo" || name == "set" {
+    if name == "math" || name == "io" || name == "time" || name == "os" || name == "json" || name == "string" || name == "collections" || name == "algo" || name == "set" || name == "http" || name == "ws" {
         return true
     }
     let query1: str = "incl \"{name}\""
@@ -533,13 +542,25 @@ export fn gen_aliased_proc: str(node: ProcNode, alias: str) {
 }
 
 
-// Modular Program Wrapper
-export fn gen_program: str(procs: str, main_body: str) {
+// First line of generated C that has to be linked with -lcurl
+export fn net_marker: str() {
+    return "/* stkt: link with -lcurl */\n"
+}
+
+// Modular Program Wrapper. net_runtime is the text of net_runtime.h if the
+// program includes http or ws, otherwise "".
+export fn gen_program: str(procs: str, main_body: str, net_runtime: str) {
     let header: str = gen_headers()
     let full_src: str = "{procs}\n{main_body}"
+    if len(net_runtime) > 0 {
+        // Scanned with the program so that the error flag runtime is included
+        full_src = "{full_src}\n{net_runtime}"
+        let marker: str = net_marker()
+        header = "{marker}{header}"
+    }
     let features: RuntimeFeatures = detect_features(full_src)
     let runtime: str = gen_runtime(features)
     let main_wrapper: str = "int main(int argc, char** argv) {\n    __stkt_argc = argc;\n    __stkt_argv = argv;\n" + main_body + "    return 0;\n}\n"
-    let full: str = header + runtime + procs + main_wrapper
+    let full: str = header + runtime + net_runtime + procs + main_wrapper
     return full
 }

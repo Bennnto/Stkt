@@ -1,3 +1,4 @@
+import shutil
 import tempfile
 import pytest
 import subprocess
@@ -8,6 +9,8 @@ from lexicals import lexer
 from semantics import SemanticAnalyze
 from codegen import CodeGenerator
 from stkt import find_c_compiler
+
+ROOT = Path(__file__).resolve().parent.parent
 
 @pytest.fixture
 def run_stkt():
@@ -36,3 +39,25 @@ def run_stkt():
             if bin_path.exists() : bin_path.unlink()
 
     return _runner
+
+
+@pytest.fixture(scope="session")
+def seed(tmp_path_factory):
+    """Build the seed in a copy of the tree: the compiler writes into compiler/."""
+    work = tmp_path_factory.mktemp("seed")
+    for name in ("compiler", "src", "examples"):
+        shutil.copytree(ROOT / name, work / name)
+    subprocess.run(
+        [find_c_compiler(), "-O2", "-w", str(ROOT / "bootstrap/stkt.c"), "-o", str(work / "stkt")],
+        check=True,
+    )
+
+    def _build(source):
+        out = work / "out"
+        out.unlink(missing_ok=True)
+        subprocess.run(["./stkt", "build", source, "-o", "out"], cwd=work, capture_output=True, timeout=120)
+        assert out.exists(), f"{source} did not compile"
+        return out
+
+    _build.work = work
+    return _build

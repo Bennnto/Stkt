@@ -605,7 +605,10 @@ def p_sync_stmt(p):
     '''sync_stmt : SYNC expression
                  | SYNC expression AS IDENT'''
     if len(p) == 3:
-        p[0] = track_pos(Sync_Node(m_path=p[2]), p, 1)
+        # http and ws export names such as close and send that clash with C and
+        # with each other, so they are always namespaced
+        name = str(getattr(p[2], "value", p[2])).strip('"')
+        p[0] = track_pos(Sync_Node(m_path=p[2], alias=name if name in ("http", "ws") else None), p, 1)
     else:
         p[0] = track_pos(Sync_Node(m_path=p[2], alias=p[4]), p, 1)
 

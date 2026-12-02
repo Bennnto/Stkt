@@ -19,5 +19,6 @@ compiler/generated_output.c
 test_bin
 output
 *.o
-.agents/
+.agents/skills/coding
 .gemini/
+*.handpatched.bak

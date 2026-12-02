@@ -1,0 +1,33 @@
+// ======================================================
+// Stkt Standard Library: WebSocket client (ws.stkt)
+// Needs libcurl with WebSocket support. Text messages only.
+// ======================================================
+
+// Connect to a ws:// or wss:// URL. Returns a socket handle, or 0 with the
+// error flag set.
+export fn connect: i32(url: str) {
+    return stkt_ws_connect(url)
+}
+
+export fn send: bool(sock: i32, text: str) {
+    return stkt_ws_send(sock, text)
+}
+
+// Wait up to timeout_ms for the next message. On timeout or disconnect returns
+// "" with the error flag set; is_open() tells the two apart.
+export fn recv: str(sock: i32, timeout_ms: i32) {
+    return stkt_ws_recv(sock, timeout_ms)
+}
+
+export fn is_open: bool(sock: i32) {
+    return stkt_ws_is_open(sock)
+}
+
+export fn close: void(sock: i32) {
+    stkt_ws_close(sock)
+}
+
+// Why the last network call failed, or "" if it succeeded
+export fn error: str() {
+    return stkt_net_error()
+}

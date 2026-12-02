@@ -95,6 +95,8 @@ def compile(source: str, output: str, opt: str = "2", emit_c: bool = False, run:
         "-o", output,
         "-lm"
     ]
+    if generator.net_runtime:
+        compile_cmd.append("-lcurl")
 
     try:
         result = subprocess.run(compile_cmd, capture_output=True, text=True)
