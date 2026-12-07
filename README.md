@@ -57,7 +57,10 @@ stkt hello.stkt
 stkt build hello.stkt -o my_app
 ./my_app
 
-# 3. View help and compiler options
+# 3. Only look for mistakes
+stkt check hello.stkt
+
+# 4. View help and compiler options
 stkt --help
 ```
 

@@ -54,34 +54,12 @@ type ProcNode {
     next: i32
 }
 
-// Function Call: add(1, 2)
-type CallNode {
-    name: str,
-    args: str,
-    next: i32
-}
-
 // Array Declaration: let A[5]: i32 = [1, 2, 3, 4, 5]
 type ArrayDeclNode {
     name: str,
     size: str,
     type_name: str,
     element: str,
-    next: i32
-}
-
-// Array Element Assignment: arr[i] = val
-type IndexAssignNode {
-    name: str,
-    index: str,
-    val: str,
-    next: i32
-}
-
-// Array Element Access: arr[i]
-type IndexAccessNode {
-    name: str,
-    index: str,
     next: i32
 }
 
@@ -190,6 +168,8 @@ type LambdaNode {
 type TypeDeclNode {
     ident : str,
     fields : str,
+    // Statements that give every field its first value
+    inits : str,
     next : i32
 }
 
@@ -197,13 +177,6 @@ type TypeDeclNode {
 type FieldNode {
     ident : str,
     type_name : str,
-    next : i32
-}
-
-// Filed Access Expression :  coordinate.x = 325
-type TypeAccessNode {
-    target : str,
-    fields : str,
     next : i32
 }
 
@@ -282,7 +255,28 @@ type RuntimeFeatures {
 }
 
 type ProgramParts {
+    // Names of the types, so that lists of them can be used anywhere
+    heads: str,
     types: str,
     decls: str,
     procs: str
 }
+
+// The file C is generated for, and what the checker found out about it
+type GenCtx {
+    src: str,
+    path: str,
+    // Where the marks of this file start in marks
+    start: i32,
+    marks: [i32]
+}
+
+// Marks: what stands at a position of the source, 0 for everything else
+export fn mark_list: i32() { return 1 }
+export fn mark_map_i32: i32() { return 2 }
+export fn mark_map_str: i32() { return 3 }
+export fn mark_module: i32() { return 4 }
+export fn mark_c_math: i32() { return 5 }
+export fn mark_struct: i32() { return 6 }
+export fn mark_enum: i32() { return 7 }
+export fn mark_text: i32() { return 8 }

@@ -1,0 +1,723 @@
+// ==========================================
+// Stkt Self-Hosted Compiler: Tree builder (build_tree.stkt)
+// ==========================================
+//
+// Source text to syntax tree. It accepts what parse.stkt accepts. The first
+// mistake is reported and moves to the end of the file, which ends all loops.
+
+incl "compiler/token.stkt"
+incl "compiler/lexer.stkt"
+incl "compiler/diag.stkt"
+incl "compiler/tree.stkt"
+
+export fn build_peek: Token(cx: CheckCtx) {
+    return next_token(cx.src, tree_get(cx.state, state_pos()))
+}
+
+export fn build_goto: void(cx: CheckCtx, pos: i32) {
+    if tree_get(cx.state, state_failed()) == 0 {
+        tree_set(cx.state, state_pos(), pos)
+    }
+}
+
+export fn build_fail: void(cx: CheckCtx, pos: i32, msg: str) {
+    if tree_get(cx.state, state_failed()) == 0 {
+        tree_push_str(cx.errs, diag_format(cx.path, cx.src, pos, "syntax error", msg))
+        build_goto(cx, len(cx.src))
+        tree_set(cx.state, state_failed(), 1)
+        tree_set(cx.state, state_stop(), 1)
+    }
+}
+
+export fn build_unexpected: void(cx: CheckCtx, tok: Token, what: str) {
+    let found: str = token_name(tok)
+    if tok.kind == TokenKind.TokUnknown {
+        build_fail(cx, tok.pos, "unexpected " + found)
+    } else {
+        build_fail(cx, tok.pos, "expected {what}, found {found}")
+    }
+}
+
+// Takes the next token, which has to be of the given kind
+export fn build_expect: Token(cx: CheckCtx, kind: TokenKind, what: str) {
+    let tok: Token = build_peek(cx)
+    if tok.kind != kind {
+        build_unexpected(cx, tok, what)
+    } else {
+        build_goto(cx, tok.next_pos)
+    }
+    return tok
+}
+
+// Takes the next token if it is of the given kind
+export fn build_accept: bool(cx: CheckCtx, kind: TokenKind) {
+    let tok: Token = build_peek(cx)
+    if tok.kind != kind {
+        return false
+    }
+    build_goto(cx, tok.next_pos)
+    return true
+}
+
+// Type names in one spelling: int is i32, float is f32
+export fn build_type_name: str(name: str) {
+    if name == "int" {
+        return "i32"
+    }
+    if name == "float" {
+        return "f32"
+    }
+    return name
+}
+
+export fn build_type_text: str(cx: CheckCtx) {
+    let tok: Token = build_peek(cx)
+    if tok.kind == TokenKind.TokLBracket {
+        build_goto(cx, tok.next_pos)
+        let elem: str = build_type_text(cx)
+        build_expect(cx, TokenKind.TokRBracket, "']'")
+        return "[" + elem + "]"
+    }
+    if tok.kind == TokenKind.TokHMap {
+        build_goto(cx, tok.next_pos)
+        build_expect(cx, TokenKind.TokLBracket, "'['")
+        let key: str = build_type_text(cx)
+        if !build_accept(cx, TokenKind.TokComma) {
+            build_expect(cx, TokenKind.TokColon, "':'")
+        }
+        let val: str = build_type_text(cx)
+        build_expect(cx, TokenKind.TokRBracket, "']'")
+        return "hmap[" + key + ": " + val + "]"
+    }
+    build_expect(cx, TokenKind.TokIdent, "a type")
+    if tok.text == "str" && build_accept(cx, TokenKind.TokLBracket) {
+        let size: Token = build_expect(cx, TokenKind.TokInt, "a length")
+        build_expect(cx, TokenKind.TokRBracket, "']'")
+        return "str[" + size.text + "]"
+    }
+    return build_type_name(tok.text)
+}
+
+export fn build_type: i32(cx: CheckCtx) {
+    let tok: Token = build_peek(cx)
+    let text: str = build_type_text(cx)
+    return tree_new(cx, "type", tok.pos, text)
+}
+
+// (a: i32, b: str)
+export fn build_params: i32(cx: CheckCtx) {
+    build_expect(cx, TokenKind.TokLParen, "'('")
+    if build_accept(cx, TokenKind.TokRParen) {
+        return 0
+    }
+    let first: i32 = 0
+    let last: i32 = 0
+    let more: bool = true
+    while more {
+        let name: Token = build_expect(cx, TokenKind.TokIdent, "a parameter name")
+        build_expect(cx, TokenKind.TokColon, "':'")
+        let param_type: i32 = build_type(cx)
+        let param: i32 = tree_link(cx, tree_new(cx, "param", name.pos, name.text), param_type, 0, 0)
+        if first == 0 {
+            first = param
+        } else {
+            tree_set_next(cx, last, param)
+        }
+        last = param
+        more = build_accept(cx, TokenKind.TokComma)
+    }
+    build_expect(cx, TokenKind.TokRParen, "',' or ')'")
+    return first
+}
+
+// Values separated by commas, up to the closing token, which is taken too
+export fn build_values: i32(cx: CheckCtx, close: TokenKind, what: str) {
+    if build_accept(cx, close) {
+        return 0
+    }
+    let first: i32 = 0
+    let last: i32 = 0
+    let more: bool = true
+    while more {
+        let value: i32 = build_value(cx)
+        if first == 0 {
+            first = value
+        } else {
+            tree_set_next(cx, last, value)
+        }
+        last = value
+        more = build_accept(cx, TokenKind.TokComma)
+    }
+    build_expect(cx, close, "',' or " + what)
+    return first
+}
+
+// A string: "interp" when it has expressions in braces, otherwise "str"
+export fn build_string: i32(cx: CheckCtx, tok: Token) {
+    let code: str = cx.src
+    let first: i32 = 0
+    let last: i32 = 0
+    let i: i32 = tok.pos + 1
+    while i < tok.next_pos - 1 {
+        let next_i: i32 = i + 1
+        if code[i] == '{' {
+            let j: i32 = i + 1
+            while j < tok.next_pos && code[j] != '}' {
+                j = j + 1
+            }
+            if j < tok.next_pos && is_valid_interp_var(code[(i + 1)..j]) {
+                build_goto(cx, i + 1)
+                let part: i32 = build_value(cx)
+                let part_end: i32 = skip_whitespace(code, tree_get(cx.state, state_pos()))
+                if part_end != j {
+                    build_fail(cx, part_end, "expected one expression between the braces")
+                    return part
+                }
+                if first == 0 {
+                    first = part
+                } else {
+                    tree_set_next(cx, last, part)
+                }
+                last = part
+                next_i = j + 1
+            }
+        }
+        i = next_i
+    }
+    build_goto(cx, tok.next_pos)
+    if first == 0 {
+        return tree_new(cx, "str", tok.pos, tok.text)
+    }
+    return tree_link(cx, tree_new(cx, "interp", tok.pos, tok.text), first, 0, 0)
+}
+
+// What can follow a value: [i], [a..b], .field, .method(...), .isok?(...), .or(...)
+export fn build_postfix: i32(cx: CheckCtx, start: i32) {
+    let value: i32 = start
+    while true {
+        let tok: Token = build_peek(cx)
+        if tok.kind == TokenKind.TokLBracket {
+            build_goto(cx, tok.next_pos)
+            let index: i32 = build_value(cx)
+            if build_accept(cx, TokenKind.TokDot) {
+                build_expect(cx, TokenKind.TokDot, "'..'")
+                let range_end: i32 = build_value(cx)
+                value = tree_link(cx, tree_new(cx, "range", tok.pos, ""), value, index, range_end)
+            } else {
+                value = tree_link(cx, tree_new(cx, "index", tok.pos, ""), value, index, 0)
+            }
+            build_expect(cx, TokenKind.TokRBracket, "']'")
+            continue
+        }
+        if tok.kind != TokenKind.TokDot {
+            return value
+        }
+        let member: Token = next_token(cx.src, tok.next_pos)
+        if member.kind == TokenKind.TokDot {
+            // The '..' of a range
+            return value
+        }
+        if member.kind == TokenKind.TokIsok || member.text == "or" {
+            build_goto(cx, member.next_pos)
+            build_expect(cx, TokenKind.TokLParen, "'('")
+            let handler: i32 = build_value(cx)
+            build_expect(cx, TokenKind.TokRParen, "')'")
+            if member.kind == TokenKind.TokIsok {
+                value = tree_link(cx, tree_new(cx, "isok", member.pos, ""), value, handler, 0)
+            } else {
+                value = tree_link(cx, tree_new(cx, "or", member.pos, ""), value, handler, 0)
+            }
+            continue
+        }
+        if !is_word(member.text) || member.kind == TokenKind.TokUnknown {
+            build_unexpected(cx, member, "a name after '.'")
+            return value
+        }
+        build_goto(cx, member.next_pos)
+        if build_accept(cx, TokenKind.TokLParen) {
+            let args: i32 = build_values(cx, TokenKind.TokRParen, "')'")
+            value = tree_link(cx, tree_new(cx, "method", member.pos, member.text), value, args, 0)
+        } else {
+            value = tree_link(cx, tree_new(cx, "member", member.pos, member.text), value, 0, 0)
+        }
+    }
+    return value
+}
+
+// onkey: <type>, onkey(<type>) or onkey(<prompt>, <type>)
+export fn build_scan: i32(cx: CheckCtx, pos: i32) {
+    let node: i32 = tree_new(cx, "scan", pos, "")
+    if build_accept(cx, TokenKind.TokColon) {
+        return tree_link(cx, node, build_type(cx), 0, 0)
+    }
+    build_expect(cx, TokenKind.TokLParen, "':' or '('")
+    let prompt: i32 = 0
+    let tok: Token = build_peek(cx)
+    if !is_primitive_type(tok.text) {
+        prompt = build_value(cx)
+        build_expect(cx, TokenKind.TokComma, "','")
+    }
+    let wanted: i32 = build_type(cx)
+    build_expect(cx, TokenKind.TokRParen, "')'")
+    return tree_link(cx, node, wanted, prompt, 0)
+}
+
+export fn build_primary: i32(cx: CheckCtx) {
+    let tok: Token = build_peek(cx)
+    if tok.kind == TokenKind.TokEof || !starts_value(tok.kind) {
+        build_unexpected(cx, tok, "a value")
+        return tree_new(cx, "name", tok.pos, "")
+    }
+    build_goto(cx, tok.next_pos)
+
+    if tok.kind == TokenKind.TokInt {
+        return tree_new(cx, "int", tok.pos, tok.text)
+    }
+    if tok.kind == TokenKind.TokFloat {
+        return tree_new(cx, "float", tok.pos, tok.text)
+    }
+    if tok.kind == TokenKind.TokChar {
+        return tree_new(cx, "char", tok.pos, tok.text)
+    }
+    if tok.kind == TokenKind.TokTrue || tok.kind == TokenKind.TokFalse {
+        return tree_new(cx, "bool", tok.pos, tok.text)
+    }
+    if tok.kind == TokenKind.TokStr {
+        return build_postfix(cx, build_string(cx, tok))
+    }
+    if tok.kind == TokenKind.TokPop || tok.kind == TokenKind.TokLen {
+        build_expect(cx, TokenKind.TokLParen, "'('")
+        let operand: i32 = build_value(cx)
+        build_expect(cx, TokenKind.TokRParen, "')'")
+        return build_postfix(cx, tree_link(cx, tree_new(cx, tok.text, tok.pos, ""), operand, 0, 0))
+    }
+    if tok.kind == TokenKind.TokNot || tok.kind == TokenKind.TokMinus || tok.kind == TokenKind.TokTilde {
+        let negated: i32 = build_primary(cx)
+        return tree_link(cx, tree_new(cx, "unary", tok.pos, tok.text), negated, 0, 0)
+    }
+    if tok.kind == TokenKind.TokLambda {
+        build_expect(cx, TokenKind.TokColon, "':'")
+        let ret_type: i32 = build_type(cx)
+        let params: i32 = build_params(cx)
+        let body: i32 = build_block(cx)
+        return tree_link(cx, tree_new(cx, "lambda", tok.pos, ""), params, ret_type, body)
+    }
+    if tok.kind == TokenKind.TokLBracket {
+        let elems: i32 = build_values(cx, TokenKind.TokRBracket, "']'")
+        return tree_link(cx, tree_new(cx, "list", tok.pos, ""), elems, 0, 0)
+    }
+    if tok.kind == TokenKind.TokLParen {
+        let inside: Token = build_peek(cx)
+        let after: Token = next_token(cx.src, inside.next_pos)
+        if is_primitive_type(inside.text) && after.kind == TokenKind.TokRParen {
+            let target: i32 = build_type(cx)
+            build_expect(cx, TokenKind.TokRParen, "')'")
+            let converted: i32 = build_primary(cx)
+            return tree_link(cx, tree_new(cx, "cast", tok.pos, ""), target, converted, 0)
+        }
+        let group: i32 = build_value(cx)
+        build_expect(cx, TokenKind.TokRParen, "')'")
+        return build_postfix(cx, group)
+    }
+    if tok.kind == TokenKind.TokOnkey {
+        return build_scan(cx, tok.pos)
+    }
+    if build_accept(cx, TokenKind.TokLParen) {
+        let args: i32 = build_values(cx, TokenKind.TokRParen, "')'")
+        return build_postfix(cx, tree_link(cx, tree_new(cx, "call", tok.pos, tok.text), args, 0, 0))
+    }
+    return build_postfix(cx, tree_new(cx, "name", tok.pos, tok.text))
+}
+
+// How tightly a binary operator binds, 0 if the token is none. Same order as C.
+export fn build_level: i32(kind: TokenKind) {
+    if kind == TokenKind.TokStar || kind == TokenKind.TokSlash || kind == TokenKind.TokPercent { return 10 }
+    if kind == TokenKind.TokPlus || kind == TokenKind.TokMinus { return 9 }
+    if kind == TokenKind.TokShl || kind == TokenKind.TokShr { return 8 }
+    if kind == TokenKind.TokLt || kind == TokenKind.TokGt || kind == TokenKind.TokLe || kind == TokenKind.TokGe { return 7 }
+    if kind == TokenKind.TokEq || kind == TokenKind.TokNe { return 6 }
+    if kind == TokenKind.TokAmp { return 5 }
+    if kind == TokenKind.TokCaret { return 4 }
+    if kind == TokenKind.TokPipe { return 3 }
+    if kind == TokenKind.TokAnd { return 2 }
+    if kind == TokenKind.TokOr { return 1 }
+    return 0
+}
+
+// Operators of at least the given level
+export fn build_binary: i32(cx: CheckCtx, level: i32) {
+    let left: i32 = build_primary(cx)
+    while true {
+        let op: Token = build_peek(cx)
+        let op_level: i32 = build_level(op.kind)
+        if op_level == 0 || op_level < level {
+            return left
+        }
+        build_goto(cx, op.next_pos)
+        let right: i32 = build_binary(cx, op_level + 1)
+        left = tree_link(cx, tree_new(cx, "binary", op.pos, op.text), left, right, 0)
+    }
+    return left
+}
+
+// Any expression, including the ternary
+export fn build_value: i32(cx: CheckCtx) {
+    let cond: i32 = build_binary(cx, 1)
+    let tok: Token = build_peek(cx)
+    if !build_accept(cx, TokenKind.TokQuestion) {
+        return cond
+    }
+    let if_true: i32 = build_value(cx)
+    build_expect(cx, TokenKind.TokColon, "':'")
+    let if_false: i32 = build_value(cx)
+    return tree_link(cx, tree_new(cx, "ternary", tok.pos, ""), cond, if_true, if_false)
+}
+
+// { statements }
+export fn build_block: i32(cx: CheckCtx) {
+    let open: Token = build_expect(cx, TokenKind.TokLBrace, "'{'")
+    let first: i32 = 0
+    let last: i32 = 0
+    while !build_accept(cx, TokenKind.TokRBrace) {
+        let tok: Token = build_peek(cx)
+        if tok.kind == TokenKind.TokEof {
+            build_unexpected(cx, tok, "'}'")
+            break
+        }
+        let stmt: i32 = build_stmt(cx)
+        if first == 0 {
+            first = stmt
+        } else {
+            tree_set_next(cx, last, stmt)
+        }
+        last = stmt
+    }
+    return tree_link(cx, tree_new(cx, "block", open.pos, ""), first, 0, 0)
+}
+
+export fn build_let: i32(cx: CheckCtx) {
+    build_expect(cx, TokenKind.TokLet, "'let'")
+    let name: Token = build_expect(cx, TokenKind.TokIdent, "a name")
+
+    // Fixed-size array: let A[5]: i32 = [1, 2, 3, 4, 5]
+    if build_accept(cx, TokenKind.TokLBracket) {
+        let size: i32 = build_value(cx)
+        build_expect(cx, TokenKind.TokRBracket, "']'")
+        build_expect(cx, TokenKind.TokColon, "':'")
+        let elem_type: i32 = build_type(cx)
+        let elems: i32 = 0
+        if build_accept(cx, TokenKind.TokAssign) {
+            elems = build_value(cx)
+        }
+        return tree_link(cx, tree_new(cx, "array", name.pos, name.text), elem_type, size, elems)
+    }
+
+    let node: i32 = tree_new(cx, "let", name.pos, name.text)
+    let var_type: i32 = 0
+    if build_accept(cx, TokenKind.TokColon) {
+        var_type = build_type(cx)
+        if !build_accept(cx, TokenKind.TokAssign) {
+            return tree_link(cx, node, var_type, 0, 0)
+        }
+    } else {
+        build_expect(cx, TokenKind.TokAssign, "':' or '='")
+    }
+
+    // New map: {} or hmap()
+    let tok: Token = build_peek(cx)
+    if tok.kind == TokenKind.TokLBrace {
+        build_goto(cx, tok.next_pos)
+        build_expect(cx, TokenKind.TokRBrace, "'}' (a map starts empty)")
+        return tree_link(cx, node, var_type, tree_new(cx, "map", tok.pos, ""), 0)
+    }
+    if tok.kind == TokenKind.TokHMap {
+        build_goto(cx, tok.next_pos)
+        build_expect(cx, TokenKind.TokLParen, "'('")
+        build_expect(cx, TokenKind.TokRParen, "')'")
+        return tree_link(cx, node, var_type, tree_new(cx, "map", tok.pos, ""), 0)
+    }
+    return tree_link(cx, node, var_type, build_value(cx), 0)
+}
+
+// Name, field or element = value, or an expression on its own
+export fn build_expr_stmt: i32(cx: CheckCtx) {
+    let target: i32 = build_value(cx)
+    let tok: Token = build_peek(cx)
+    if build_accept(cx, TokenKind.TokAssign) {
+        return tree_link(cx, tree_new(cx, "assign", tok.pos, ""), target, build_value(cx), 0)
+    }
+    return tree_link(cx, tree_new(cx, "expr", tok.pos, ""), target, 0, 0)
+}
+
+export fn build_if: i32(cx: CheckCtx) {
+    let tok: Token = build_expect(cx, TokenKind.TokIf, "'if'")
+    let cond: i32 = build_binary(cx, 1)
+    let then_block: i32 = build_block(cx)
+    let else_part: i32 = 0
+    if build_accept(cx, TokenKind.TokElse) {
+        let after: Token = build_peek(cx)
+        if after.kind == TokenKind.TokIf {
+            else_part = build_if(cx)
+        } else {
+            else_part = build_block(cx)
+        }
+    }
+    return tree_link(cx, tree_new(cx, "if", tok.pos, ""), cond, then_block, else_part)
+}
+
+// First or last part of a for header
+export fn build_for_part: i32(cx: CheckCtx) {
+    let tok: Token = build_peek(cx)
+    if tok.kind == TokenKind.TokLet {
+        return build_let(cx)
+    }
+    return build_expr_stmt(cx)
+}
+
+export fn build_for: i32(cx: CheckCtx) {
+    let tok: Token = build_expect(cx, TokenKind.TokFor, "'for'")
+    let name: Token = build_peek(cx)
+    let after: Token = next_token(cx.src, name.next_pos)
+    if name.kind == TokenKind.TokIdent && after.kind == TokenKind.TokIn {
+        build_goto(cx, after.next_pos)
+        let coll: i32 = build_binary(cx, 1)
+        let in_body: i32 = build_block(cx)
+        return tree_link(cx, tree_new(cx, "forin", name.pos, name.text), coll, in_body, 0)
+    }
+    let has_paren: bool = build_accept(cx, TokenKind.TokLParen)
+    let init: i32 = build_for_part(cx)
+    build_expect(cx, TokenKind.TokSemicolon, "';'")
+    let cond: i32 = build_binary(cx, 1)
+    build_expect(cx, TokenKind.TokSemicolon, "';'")
+    let last_part: i32 = build_for_part(cx)
+    tree_set_next(cx, cond, last_part)
+    if has_paren {
+        build_expect(cx, TokenKind.TokRParen, "')'")
+    }
+    let body: i32 = build_block(cx)
+    return tree_link(cx, tree_new(cx, "for", tok.pos, ""), init, cond, body)
+}
+
+export fn build_match: i32(cx: CheckCtx) {
+    let tok: Token = build_expect(cx, TokenKind.TokMatch, "'match'")
+    let value: i32 = build_binary(cx, 1)
+    build_expect(cx, TokenKind.TokLBrace, "'{'")
+    let first: i32 = 0
+    let last: i32 = 0
+    while !build_accept(cx, TokenKind.TokRBrace) {
+        let start: Token = build_peek(cx)
+        let target: i32 = 0
+        if !build_accept(cx, TokenKind.TokDefault) {
+            build_expect(cx, TokenKind.TokCase, "'case' or '}'")
+            let wanted: Token = build_peek(cx)
+            if wanted.kind == TokenKind.TokDefault || wanted.text == "_" {
+                build_goto(cx, wanted.next_pos)
+            } else {
+                target = build_binary(cx, 1)
+            }
+        }
+        let body: i32 = build_block(cx)
+        let branch: i32 = tree_link(cx, tree_new(cx, "case", start.pos, ""), target, body, 0)
+        if first == 0 {
+            first = branch
+        } else {
+            tree_set_next(cx, last, branch)
+        }
+        last = branch
+        if tree_get(cx.state, state_failed()) == 1 {
+            break
+        }
+    }
+    return tree_link(cx, tree_new(cx, "match", tok.pos, ""), value, first, 0)
+}
+
+// type Point { x: i32, y: i32 }. The commas may be left out.
+export fn build_struct: i32(cx: CheckCtx) {
+    build_expect(cx, TokenKind.TokType, "'type'")
+    let name: Token = build_expect(cx, TokenKind.TokIdent, "a name")
+    build_expect(cx, TokenKind.TokLBrace, "'{'")
+    let first: i32 = 0
+    let last: i32 = 0
+    while !build_accept(cx, TokenKind.TokRBrace) {
+        let tok: Token = build_peek(cx)
+        if !is_word(tok.text) || tok.kind == TokenKind.TokUnknown {
+            build_unexpected(cx, tok, "a field name or '}'")
+            break
+        }
+        build_goto(cx, tok.next_pos)
+        build_expect(cx, TokenKind.TokColon, "':'")
+        let field_type: i32 = build_type(cx)
+        let item: i32 = tree_link(cx, tree_new(cx, "field", tok.pos, tok.text), field_type, 0, 0)
+        if first == 0 {
+            first = item
+        } else {
+            tree_set_next(cx, last, item)
+        }
+        last = item
+        build_accept(cx, TokenKind.TokComma)
+    }
+    return tree_link(cx, tree_new(cx, "struct", name.pos, name.text), first, 0, 0)
+}
+
+export fn build_enum: i32(cx: CheckCtx) {
+    build_expect(cx, TokenKind.TokEnum, "'enum'")
+    let name: Token = build_expect(cx, TokenKind.TokIdent, "a name")
+    build_expect(cx, TokenKind.TokLBrace, "'{'")
+    let first: i32 = 0
+    let last: i32 = 0
+    while !build_accept(cx, TokenKind.TokRBrace) {
+        let tok: Token = build_expect(cx, TokenKind.TokIdent, "a name or '}'")
+        if tree_get(cx.state, state_failed()) == 1 {
+            break
+        }
+        let item: i32 = tree_new(cx, "variant", tok.pos, tok.text)
+        if first == 0 {
+            first = item
+        } else {
+            tree_set_next(cx, last, item)
+        }
+        last = item
+        build_accept(cx, TokenKind.TokComma)
+    }
+    return tree_link(cx, tree_new(cx, "enum", name.pos, name.text), first, 0, 0)
+}
+
+// A statement that can stand in a block
+export fn build_stmt: i32(cx: CheckCtx) {
+    let tok: Token = build_peek(cx)
+    if tok.kind == TokenKind.TokLet { return build_let(cx) }
+    if tok.kind == TokenKind.TokIf { return build_if(cx) }
+    if tok.kind == TokenKind.TokFor { return build_for(cx) }
+    if tok.kind == TokenKind.TokMatch { return build_match(cx) }
+    if tok.kind == TokenKind.TokType { return build_struct(cx) }
+    if tok.kind == TokenKind.TokEnum { return build_enum(cx) }
+
+    if tok.kind == TokenKind.TokConst {
+        build_goto(cx, tok.next_pos)
+        let name: Token = build_expect(cx, TokenKind.TokIdent, "a name")
+        build_expect(cx, TokenKind.TokColon, "':'")
+        let const_type: i32 = build_type(cx)
+        build_expect(cx, TokenKind.TokAssign, "'='")
+        return tree_link(cx, tree_new(cx, "const", name.pos, name.text), const_type, build_value(cx), 0)
+    }
+    if tok.kind == TokenKind.TokAppend {
+        build_goto(cx, tok.next_pos)
+        build_expect(cx, TokenKind.TokLParen, "'('")
+        let target: i32 = build_value(cx)
+        build_expect(cx, TokenKind.TokComma, "','")
+        let added: i32 = build_value(cx)
+        build_expect(cx, TokenKind.TokRParen, "')'")
+        return tree_link(cx, tree_new(cx, "append", tok.pos, ""), target, added, 0)
+    }
+    if tok.kind == TokenKind.TokOnscreen {
+        build_goto(cx, tok.next_pos)
+        return tree_link(cx, tree_new(cx, "onscreen", tok.pos, ""), build_value(cx), 0, 0)
+    }
+    if tok.kind == TokenKind.TokReturn {
+        build_goto(cx, tok.next_pos)
+        let after: Token = build_peek(cx)
+        let result: i32 = 0
+        if starts_value(after.kind) {
+            result = build_value(cx)
+        }
+        return tree_link(cx, tree_new(cx, "return", tok.pos, ""), result, 0, 0)
+    }
+    if tok.kind == TokenKind.TokBreak || tok.kind == TokenKind.TokContinue {
+        build_goto(cx, tok.next_pos)
+        return tree_new(cx, tok.text, tok.pos, "")
+    }
+    if tok.kind == TokenKind.TokWhile {
+        build_goto(cx, tok.next_pos)
+        let cond: i32 = build_binary(cx, 1)
+        let while_body: i32 = build_block(cx)
+        return tree_link(cx, tree_new(cx, "while", tok.pos, ""), cond, while_body, 0)
+    }
+    if tok.kind == TokenKind.TokLoop {
+        build_goto(cx, tok.next_pos)
+        let times: i32 = build_binary(cx, 1)
+        let every: i32 = 0
+        if build_accept(cx, TokenKind.TokStep) {
+            every = build_binary(cx, 1)
+        }
+        let loop_body: i32 = build_block(cx)
+        return tree_link(cx, tree_new(cx, "loop", tok.pos, ""), times, every, loop_body)
+    }
+    if !starts_value(tok.kind) {
+        build_unexpected(cx, tok, "a statement")
+        return tree_new(cx, "break", tok.pos, "")
+    }
+    return build_expr_stmt(cx)
+}
+
+export fn build_fn: i32(cx: CheckCtx) {
+    build_expect(cx, TokenKind.TokProc, "'fn'")
+    let name: Token = build_expect(cx, TokenKind.TokIdent, "a name")
+    build_expect(cx, TokenKind.TokColon, "':' and the result type")
+    let ret_type: i32 = build_type(cx)
+    let params: i32 = build_params(cx)
+    let body: i32 = build_block(cx)
+    return tree_link(cx, tree_new(cx, "fn", name.pos, name.text), params, ret_type, body)
+}
+
+// Statements that only stand at the top of a file, and all others
+export fn build_top: i32(cx: CheckCtx) {
+    let tok: Token = build_peek(cx)
+    if tok.kind == TokenKind.TokProc {
+        return build_fn(cx)
+    }
+    if tok.kind == TokenKind.TokSync {
+        build_goto(cx, tok.next_pos)
+        let path: Token = build_expect(cx, TokenKind.TokStr, "a module name in quotes")
+        let alias: i32 = 0
+        if build_accept(cx, TokenKind.TokAs) {
+            let alias_name: Token = build_expect(cx, TokenKind.TokIdent, "a name")
+            alias = tree_new(cx, "alias", alias_name.pos, alias_name.text)
+        }
+        // http and ws always get a name, see parse_sync
+        if alias == 0 && path.text == "\"http\"" {
+            alias = tree_new(cx, "alias", path.pos, "http")
+        }
+        if alias == 0 && path.text == "\"ws\"" {
+            alias = tree_new(cx, "alias", path.pos, "ws")
+        }
+        return tree_link(cx, tree_new(cx, "incl", path.pos, path.text), alias, 0, 0)
+    }
+    if tok.kind == TokenKind.TokExport {
+        build_goto(cx, tok.next_pos)
+        let decl: Token = build_peek(cx)
+        if decl.kind == TokenKind.TokProc {
+            return tree_link(cx, tree_new(cx, "export", tok.pos, ""), build_fn(cx), 0, 0)
+        }
+        if decl.kind == TokenKind.TokType {
+            return tree_link(cx, tree_new(cx, "export", tok.pos, ""), build_struct(cx), 0, 0)
+        }
+        if decl.kind == TokenKind.TokEnum {
+            return tree_link(cx, tree_new(cx, "export", tok.pos, ""), build_enum(cx), 0, 0)
+        }
+        let name: Token = build_expect(cx, TokenKind.TokIdent, "'fn', 'type', 'enum' or a name")
+        return tree_new(cx, "export", name.pos, name.text)
+    }
+    return build_stmt(cx)
+}
+
+// The tree of cx.src. A syntax error is added to cx.errs.
+export fn build_tree: i32(cx: CheckCtx) {
+    tree_set(cx.state, state_pos(), 0)
+    tree_set(cx.state, state_failed(), 0)
+    let first: i32 = 0
+    let last: i32 = 0
+    while true {
+        let tok: Token = build_peek(cx)
+        if tok.kind == TokenKind.TokEof {
+            break
+        }
+        let stmt: i32 = build_top(cx)
+        if first == 0 {
+            first = stmt
+        } else {
+            tree_set_next(cx, last, stmt)
+        }
+        last = stmt
+    }
+    return tree_link(cx, tree_new(cx, "program", 0, ""), first, 0, 0)
+}

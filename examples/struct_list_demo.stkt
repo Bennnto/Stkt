@@ -1,0 +1,67 @@
+// A list of your own types, here the tasks of a team
+
+enum State { Open, Done }
+
+type Task {
+    title: str,
+    hours: i32,
+    state: State
+}
+
+type Person {
+    name: str,
+    tasks: [Task]
+}
+
+fn hours_left: i32(tasks: [Task]) {
+    let total: i32 = 0
+    for t in tasks {
+        if t.state == State.Open {
+            total = total + t.hours
+        }
+    }
+    return total
+}
+
+fn find_person: i32(people: [Person], name: str) {
+    for let i: i32 = 0; i < len(people); i = i + 1 {
+        if people[i].name == name {
+            return i
+        }
+    }
+    return -1
+}
+
+fn busy: [Person](people: [Person], limit: i32) {
+    let found: [Person] = []
+    for p in people {
+        if hours_left(p.tasks) > limit {
+            append(found, p)
+        }
+    }
+    return found
+}
+
+let ann_tasks: [Task] = [Task("write parser", 5, State.Open), Task("fix lexer", 2, State.Open)]
+let people: [Person] = [Person("Ann", ann_tasks)]
+
+// A variable without a value starts with empty lists and text
+let bob: Person
+bob.name = "Bob"
+append(bob.tasks, Task("test", 1, State.Open))
+append(people, bob)
+
+// Elements and their fields can be changed in place
+people[0].tasks[1].state = State.Done
+people[1].tasks[0].hours = people[1].tasks[0].hours + 8
+
+for p in people {
+    onscreen "{p.name}: {len(p.tasks)} tasks, {hours_left(p.tasks)} hours left"
+}
+onscreen find_person(people, "Bob")
+
+let overloaded: [Person] = busy(people, 6)
+onscreen overloaded[0].name
+
+let last: Person = pop(people)
+onscreen "{last.name} left, {len(people)} remains"

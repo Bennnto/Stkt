@@ -45,20 +45,50 @@ export fn get_runtime_core: str() {
     out = out + "static inline __attribute__((unused)) char* __stkt_s_char(char v) { return stkt_format(\"%c\", v); }\n"
     out = out + "static inline __attribute__((unused)) char* __stkt_s_bool(bool v) { return (char*)(v ? \"true\" : \"false\"); }\n"
     out = out + "#define STKT_STR(x) _Generic((x), char*: __stkt_s_str, const char*: __stkt_s_str, bool: __stkt_s_bool, char: __stkt_s_char, float: __stkt_s_dbl, double: __stkt_s_dbl, unsigned char: __stkt_s_uint, unsigned short: __stkt_s_uint, unsigned int: __stkt_s_uint, unsigned long: __stkt_s_uint, unsigned long long: __stkt_s_uint, default: __stkt_s_int)(x)\n"
+    // Mistakes that only show while the program runs. STKT_FILE is the module the code came from.
+    out = out + "static __attribute__((unused, noreturn)) void __stkt_stop(const char* file, int line, const char* msg) { fflush(stdout); fprintf(stderr, \"%s:%d: runtime error: %s\\n\", file, line, msg); exit(1); }\n"
+    out = out + "static __attribute__((unused, noreturn)) void __stkt_stop_index(int64_t i, int64_t n, const char* file, int line) { char msg[96]; if (n == INT64_MAX) snprintf(msg, sizeof(msg), \"index %lld is out of range\", (long long)i); else snprintf(msg, sizeof(msg), \"index %lld is out of range, the size is %lld\", (long long)i, (long long)n); __stkt_stop(file, line, msg); }\n"
+    out = out + "static inline __attribute__((unused)) int64_t __stkt_at(int64_t i, int64_t n, const char* file, int line) { if (__builtin_expect(i < 0 || i >= n, 0)) __stkt_stop_index(i, n, file, line); return i; }\n"
+    // Size of an array; a string only has a pointer, so its end is not known here.
+    // The + 0 keeps clang from warning about the size of a pointer.
+    out = out + "#define STKT_COUNT(x) (__builtin_types_compatible_p(__typeof__(x), __typeof__(&(x)[0])) ? INT64_MAX : (int64_t)((sizeof(x) + 0) / sizeof((x)[0])))\n"
+    out = out + "static inline __attribute__((unused)) int64_t __stkt_size(int64_t n, const char* file, int line) { if (n < 0) { char msg[64]; snprintf(msg, sizeof(msg), \"an array cannot have size %lld\", (long long)n); __stkt_stop(file, line, msg); } return n; }\n"
+    // STKT_DIV(a, /, b, line): division that stops on a whole number 0
+    out = out + "#define STKT_DIV(a, op, b, line) ({ __auto_type __a = (a); __auto_type __b = (b); if (_Generic(__b, float: 0, double: 0, default: 1) && __b == 0) __stkt_stop(STKT_FILE, line, \"division by zero\"); __a op __b; })\n"
+    // STKT_EQ(a, b): compares strings by their text and everything else by value
+    out = out + "static inline __attribute__((unused)) bool __stkt_same(const char* a, const char* b) { return strcmp(a ? a : \"\", b ? b : \"\") == 0; }\n"
+    out = out + "#define STKT_EQ(a, b) ({ __auto_type __a = (a); __auto_type __b = (b); _Generic(__a, char*: 1, const char*: 1, default: 0) ? __stkt_same((const char*)(uintptr_t)__a, (const char*)(uintptr_t)__b) : __a == __b; })\n"
     return out
 }
 
 export fn get_runtime_slices: str() {
     let out: str = ""
     out = out + "#define STKT_SLICE_DEFINE(TYPE, NAME) typedef struct { TYPE* data; size_t len; size_t cap; } __stkt_slice_buf_##NAME; typedef struct { __stkt_slice_buf_##NAME* buf; } NAME;\n"
+    out = out + "STKT_SLICE_DEFINE(int8_t, stkt_slice_i8)\n"
+    out = out + "STKT_SLICE_DEFINE(int16_t, stkt_slice_i16)\n"
     out = out + "STKT_SLICE_DEFINE(int32_t, stkt_slice_i32)\n"
     out = out + "STKT_SLICE_DEFINE(int64_t, stkt_slice_i64)\n"
+    out = out + "STKT_SLICE_DEFINE(uint8_t, stkt_slice_u8)\n"
+    out = out + "STKT_SLICE_DEFINE(uint16_t, stkt_slice_u16)\n"
+    out = out + "STKT_SLICE_DEFINE(uint32_t, stkt_slice_u32)\n"
+    out = out + "STKT_SLICE_DEFINE(uint64_t, stkt_slice_u64)\n"
     out = out + "STKT_SLICE_DEFINE(float, stkt_slice_f32)\n"
     out = out + "STKT_SLICE_DEFINE(double, stkt_slice_f64)\n"
+    out = out + "STKT_SLICE_DEFINE(bool, stkt_slice_bool)\n"
+    out = out + "STKT_SLICE_DEFINE(char, stkt_slice_char)\n"
     out = out + "STKT_SLICE_DEFINE(char*, stkt_slice_str)\n"
+    // STKT_LEN(x): length of a string or of any list. Every list is one pointer to
+    // a buffer that starts with its data pointer and its length.
+    out = out + "static inline __attribute__((unused)) int32_t __stkt_len_cstr(const void* s) { return s ? (int32_t)strlen((const char*)s) : 0; }\n"
+    out = out + "static inline __attribute__((unused)) int32_t __stkt_len_list(const void* buf) { return buf ? (int32_t)*(const size_t*)((const char*)buf + sizeof(void*)) : 0; }\n"
+    out = out + "#define STKT_LEN(x) ({ __auto_type __l = (x); void* __p; memcpy(&__p, &__l, sizeof(__p)); _Generic(__l, char*: __stkt_len_cstr, const char*: __stkt_len_cstr, default: __stkt_len_list)(__p); })\n"
+    // STKT_ITEM(list, i, line): an element, which can also be assigned to
+    out = out + "#define STKT_ITEM(x, i, line) (*({ __auto_type __l = (x); int64_t __i = (i); __stkt_at(__i, (int64_t)__l.buf->len, STKT_FILE, line); &__l.buf->data[__i]; }))\n"
     out = out + "#define STKT_SLICE_INIT(s) do { (s).buf = malloc(sizeof(*((s).buf))); (s).buf->data = NULL; (s).buf->len = 0; (s).buf->cap = 0; } while(0)\n"
-    out = out + "#define STKT_SLICE_APPEND(s, val) do { if ((s).buf->len >= (s).buf->cap) { (s).buf->cap = ((s).buf->cap == 0) ? 4 : ((s).buf->cap * 2); (s).buf->data = realloc((s).buf->data, (s).buf->cap * sizeof(*((s).buf->data))); } (s).buf->data[(s).buf->len++] = (val); } while(0)\n"
-    out = out + "#define STKT_SLICE_POP(s) ((s).buf->data[--((s).buf->len)])\n"
+    out = out + "#define STKT_NEW_LIST(type) ({ type __n; STKT_SLICE_INIT(__n); __n; })\n"
+    // The value comes first: working it out can make the list grow
+    out = out + "#define STKT_SLICE_APPEND(s, val) do { __auto_type __val = (val); __auto_type __s = (s); if (__s.buf->len >= __s.buf->cap) { __s.buf->cap = (__s.buf->cap == 0) ? 4 : (__s.buf->cap * 2); __s.buf->data = realloc(__s.buf->data, __s.buf->cap * sizeof(*(__s.buf->data))); } __s.buf->data[__s.buf->len++] = __val; } while(0)\n"
+    out = out + "#define STKT_SLICE_POP(s, line) ({ __auto_type __s = (s); if (__s.buf->len == 0) __stkt_stop(STKT_FILE, line, \"pop() on an empty list\"); __s.buf->data[--(__s.buf->len)]; })\n"
     out = out + "#define STKT_SLICE_LEN(s) ((int32_t)((s).buf->len))\n"
     return out
 }
@@ -74,6 +104,9 @@ export fn get_runtime_error: str() {
 export fn get_runtime_strings: str() {
     let out: str = ""
     out = out + "static inline __attribute__((unused)) char* stkt_str_concat(const char* s1, const char* s2) { if (!s1) s1 = \"\"; if (!s2) s2 = \"\"; size_t l1 = strlen(s1); size_t l2 = strlen(s2); char* r = (char*)malloc(l1 + l2 + 1); if (!r) return \"\"; memcpy(r, s1, l1); memcpy(r + l1, s2, l2); r[l1 + l2] = 0; return r; }\n"
+    // STKT_ADD(a, b): joins strings and adds numbers
+    out = out + "#define __STKT_NUM(x) _Generic((x), char*: 0, const char*: 0, default: (x))\n"
+    out = out + "#define STKT_ADD(a, b) ({ __auto_type __a = (a); __auto_type __b = (b); _Generic(__a, char*: stkt_str_concat((const char*)(uintptr_t)__a, (const char*)(uintptr_t)__b), const char*: stkt_str_concat((const char*)(uintptr_t)__a, (const char*)(uintptr_t)__b), default: __STKT_NUM(__a) + __STKT_NUM(__b)); })\n"
     out = out + "static inline __attribute__((unused)) char* stkt_str_slice(const char* s, int32_t start, int32_t end) { if (!s) return \"\"; int32_t l = (int32_t)strlen(s); if (start < 0) start = 0; if (end > l) end = l; if (start >= end) { char* e = (char*)malloc(1); e[0] = 0; return e; } int32_t sub_len = end - start; char* r = (char*)malloc(sub_len + 1); if (!r) return \"\"; memcpy(r, s + start, sub_len); r[sub_len] = 0; return r; }\n"
     out = out + "static inline __attribute__((unused)) stkt_slice_str stkt_str_split(const char* s, const char* sep) { stkt_slice_str res; STKT_SLICE_INIT(res); if (!s || !sep) return res; size_t sl = strlen(sep); if (sl == 0) { STKT_SLICE_APPEND(res, strdup(s)); return res; } const char* curr = s; const char* found; while ((found = strstr(curr, sep)) != NULL) { size_t pl = found - curr; char* p = (char*)malloc(pl + 1); memcpy(p, curr, pl); p[pl] = 0; STKT_SLICE_APPEND(res, p); curr = found + sl; } STKT_SLICE_APPEND(res, strdup(curr)); return res; }\n"
     out = out + "static inline __attribute__((unused)) char* stkt_str_trim(const char* s) { if (!s) return \"\"; while (isspace((unsigned char)*s)) s++; if (*s == 0) return strdup(\"\"); const char* end = s + strlen(s) - 1; while (end > s && isspace((unsigned char)*end)) end--; size_t l = end - s + 1; char* r = (char*)malloc(l + 1); memcpy(r, s, l); r[l] = 0; return r; }\n"

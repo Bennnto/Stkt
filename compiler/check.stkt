@@ -1,0 +1,1940 @@
+// ==========================================
+// Stkt Self-Hosted Compiler: Checker (check.stkt)
+// ==========================================
+//
+// Finds mistakes in names and types before any C is generated. First all files
+// are read and their functions and types collected, then the code is checked.
+//
+// Types are strings: i32, str, str[8], [i32], hmap[str: i32], a struct or enum
+// name, and these that cannot be written in a program:
+//   #int #float   a number as written, which fits several types
+//   array T       let a[5]: T
+//   fn(A, B) -> R a function
+//   error         already reported, fits everything
+
+incl "compiler/lexer.stkt"
+incl "compiler/diag.stkt"
+incl "compiler/tree.stkt"
+incl "compiler/build_tree.stkt"
+
+// ---------- Reporting ----------
+
+export fn check_fail_at: void(cx: CheckCtx, pos: i32, msg: str) {
+    tree_push_str(cx.errs, diag_format(cx.path, cx.src, pos, "type error", msg))
+}
+
+export fn check_fail: void(cx: CheckCtx, id: i32, msg: str) {
+    check_fail_at(cx, tree_start(cx, id), msg)
+}
+
+export fn check_starts: bool(text: str, start: str) {
+    return len(text) >= len(start) && text[0..len(start)] == start
+}
+
+// A type as shown in messages
+export fn check_show: str(t: str) {
+    if t == "#int" { return "i32" }
+    if t == "#float" { return "f32" }
+    if check_starts(t, "array ") { return "an array of " + t[6..len(t)] }
+    if check_starts(t, "fn(") { return "a function" }
+    return t
+}
+
+// "1 argument", "2 arguments"
+export fn check_plural: str(n: i32, word: str) {
+    if n == 1 {
+        return "{n} {word}"
+    }
+    return "{n} {word}s"
+}
+
+// Tells the code generator what stands at a position of the current file
+export fn check_mark: void(cx: CheckCtx, pos: i32, mark: i32) {
+    let file_start: i32 = tree_get(cx.mod_starts, tree_get(cx.state, state_file()))
+    tree_set(cx.marks, file_start + pos, mark)
+}
+
+// ---------- Kinds of types ----------
+
+// Bits of an integer type: positive for signed, negative for unsigned, 0 for others
+export fn check_int_bits: i32(t: str) {
+    if t == "i32" || t == "#int" { return 32 }
+    if t == "i64" { return 64 }
+    if t == "i16" { return 16 }
+    if t == "i8" { return 8 }
+    if t == "u8" { return 0 - 8 }
+    if t == "u16" { return 0 - 16 }
+    if t == "u32" { return 0 - 32 }
+    if t == "u64" { return 0 - 64 }
+    return 0
+}
+
+export fn check_is_float: bool(t: str) {
+    return t == "f32" || t == "f64" || t == "#float"
+}
+
+export fn check_is_number: bool(t: str) {
+    return check_int_bits(t) != 0 || check_is_float(t)
+}
+
+export fn check_is_list: bool(t: str) {
+    return len(t) > 2 && t[0] == '['
+}
+
+export fn check_is_map: bool(t: str) {
+    return check_starts(t, "hmap[")
+}
+
+export fn check_is_str: bool(t: str) {
+    return t == "str" || check_starts(t, "str[")
+}
+
+export fn check_map_value: str(t: str) {
+    // hmap[str: i32]
+    return t[10..len(t) - 1]
+}
+
+// Kinds of definitions
+export fn check_def_private: i32() { return 1 }
+export fn check_def_fn: i32() { return 2 }
+export fn check_def_struct: i32() { return 3 }
+export fn check_def_enum: i32() { return 4 }
+export fn check_def_alias: i32() { return 5 }
+
+export fn check_def_kind: i32(cx: CheckCtx, def: i32) { return tree_get(cx.def_info, def * 4) }
+export fn check_def_first: i32(cx: CheckCtx, def: i32) { return tree_get(cx.def_info, def * 4 + 1) }
+export fn check_def_count: i32(cx: CheckCtx, def: i32) { return tree_get(cx.def_info, def * 4 + 2) }
+export fn check_def_file: i32(cx: CheckCtx, def: i32) { return tree_get(cx.def_info, def * 4 + 3) }
+
+// Number of a definition, or -1. what is "fn", "type" or "alias".
+export fn check_find_def: i32(cx: CheckCtx, name: str, what: str) {
+    let n: i32 = tree_count(cx.def_names)
+    let i: i32 = 0
+    while i < n {
+        if tree_str(cx.def_names, i) == name {
+            let k: i32 = check_def_kind(cx, i)
+            if what == "fn" && (k == check_def_fn() || k == check_def_private()) { return i }
+            if what == "type" && (k == check_def_struct() || k == check_def_enum()) { return i }
+            if what == "alias" && k == check_def_alias() && check_def_file(cx, i) == tree_get(cx.state, state_file()) { return i }
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+export fn check_is_enum: bool(cx: CheckCtx, t: str) {
+    let def: i32 = check_find_def(cx, t, "type")
+    return def >= 0 && check_def_kind(cx, def) == check_def_enum()
+}
+
+// Can a value of type got be used where want is needed, without losing anything?
+export fn check_fits: bool(cx: CheckCtx, want: str, got: str) {
+    if want == got || want == "error" || got == "error" {
+        return true
+    }
+    if check_is_str(want) && check_is_str(got) {
+        return true
+    }
+    let want_bits: i32 = check_int_bits(want)
+    let got_bits: i32 = check_int_bits(got)
+    if got == "#int" {
+        return check_is_number(want)
+    }
+    if got == "#float" {
+        return check_is_float(want)
+    }
+    if got == "f32" {
+        return want == "f64"
+    }
+    // Values of an enum are i32, and a char is a small number
+    if got == "char" || (want_bits != 0 && check_is_enum(cx, got)) {
+        return want_bits >= 32 || (got == "char" && want_bits == 16)
+    }
+    if got_bits == 0 {
+        return false
+    }
+    if check_is_float(want) {
+        // f64 holds every 32 bit number, f32 every 16 bit one
+        return (want == "f64" && got_bits <= 32 && got_bits >= 0 - 32) || (got_bits <= 16 && got_bits >= 0 - 16)
+    }
+    if got_bits > 0 {
+        return want_bits > got_bits
+    }
+    return want_bits > 0 - got_bits || want_bits < got_bits
+}
+
+// Type of a + b for numbers, "" if they do not go together
+export fn check_number_pair: str(cx: CheckCtx, left: str, right: str) {
+    if left == "error" || right == "error" {
+        return "error"
+    }
+    let l: str = left
+    let r: str = right
+    if l == "char" || check_is_enum(cx, l) { l = "i32" }
+    if r == "char" || check_is_enum(cx, r) { r = "i32" }
+    if !check_is_number(l) || !check_is_number(r) {
+        return ""
+    }
+    if l == "#int" { return r }
+    if r == "#int" { return l }
+    if check_fits(cx, l, r) { return l }
+    if check_fits(cx, r, l) { return r }
+    return ""
+}
+
+// Does a whole number as written fit the type?
+export fn check_int_fits: bool(digits: str, negative: bool, t: str) {
+    let max: str = ""
+    if t == "i8" { max = "127" }
+    if t == "i16" { max = "32767" }
+    if t == "i32" { max = "2147483647" }
+    if t == "i64" { max = "9223372036854775807" }
+    if negative {
+        if t == "i8" { max = "128" }
+        if t == "i16" { max = "32768" }
+        if t == "i32" { max = "2147483648" }
+        if t == "i64" { max = "9223372036854775808" }
+    }
+    if t == "u8" { max = "255" }
+    if t == "u16" { max = "65535" }
+    if t == "u32" { max = "4294967295" }
+    if t == "u64" { max = "18446744073709551615" }
+    if len(max) == 0 {
+        return true
+    }
+    let start: i32 = 0
+    while start < len(digits) - 1 && digits[start] == '0' {
+        start = start + 1
+    }
+    if negative && check_int_bits(t) < 0 {
+        return digits[start] == '0'
+    }
+    let size: i32 = len(digits) - start
+    if size != len(max) {
+        return size < len(max)
+    }
+    let i: i32 = 0
+    while i < size {
+        if digits[start + i] != max[i] {
+            return digits[start + i] < max[i]
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// ---------- Values against a wanted type ----------
+
+// Checks that a value of type got can be used as want. what names the place.
+export fn check_match: void(cx: CheckCtx, want: str, got: str, id: i32, what: str) {
+    let shown_got: str = check_show(got)
+    let shown_want: str = check_show(want)
+    if !check_fits(cx, want, got) {
+        if got == "void" {
+            check_fail(cx, id, "{what} is {shown_want} but this gives no value")
+            return
+        }
+        let hint: str = ""
+        if check_is_number(want) && (check_is_number(got) || got == "char") {
+            hint = ", write ({shown_want}) in front to convert it"
+        }
+        check_fail(cx, id, "{what} is {shown_want} but this value is {shown_got}{hint}")
+        return
+    }
+    if got == "#int" && check_int_bits(want) != 0 {
+        let number: i32 = id
+        let negative: bool = false
+        if tree_kind(cx, id) == "unary" && tree_text(cx, id) == "-" {
+            negative = true
+            number = tree_a(cx, id)
+        }
+        let digits: str = tree_text(cx, number)
+        if tree_kind(cx, number) == "int" && !check_int_fits(digits, negative, want) {
+            if negative {
+                digits = "-" + digits
+            }
+            check_fail(cx, id, "{digits} does not fit in {shown_want}")
+        }
+    }
+}
+
+export fn check_want: void(cx: CheckCtx, want: str, id: i32, what: str) {
+    let got: str = check_expr(cx, id)
+    check_match(cx, want, got, id, what)
+}
+
+// The elements of a list literal
+export fn check_elems: void(cx: CheckCtx, want: str, first: i32) {
+    let elem: i32 = first
+    while elem != 0 {
+        check_want(cx, want, elem, "an element")
+        elem = tree_next(cx, elem)
+    }
+}
+
+export fn check_cond: void(cx: CheckCtx, id: i32) {
+    let t: str = check_expr(cx, id)
+    let shown: str = check_show(t)
+    if t != "bool" && t != "error" {
+        check_fail(cx, id, "a condition must be bool but this value is {shown}")
+    }
+}
+
+export fn check_whole: void(cx: CheckCtx, id: i32, what: str) {
+    let t: str = check_expr(cx, id)
+    let shown: str = check_show(t)
+    if check_int_bits(t) == 0 && t != "error" && t != "char" && !check_is_enum(cx, t) {
+        check_fail(cx, id, "{what} must be a whole number but this value is {shown}")
+    }
+}
+
+// A value that can be printed or put in a string
+export fn check_printable: void(cx: CheckCtx, id: i32) {
+    let t: str = check_expr(cx, id)
+    let shown: str = check_show(t)
+    if t == "void" {
+        check_fail(cx, id, "this gives no value to show")
+        return
+    }
+    if !check_is_number(t) && !check_is_str(t) && t != "bool" && t != "char" && t != "error" && !check_is_enum(cx, t) {
+        check_fail(cx, id, "a value of type {shown} cannot be shown")
+    }
+}
+
+// ---------- Names ----------
+
+// Checks a type that is written in the program and returns it
+export fn check_type: str(cx: CheckCtx, id: i32) {
+    let t: str = tree_text(cx, id)
+    let pos: i32 = tree_pos(cx, id)
+    if is_primitive_type(t) || check_starts(t, "str[") {
+        return t
+    }
+    if check_is_list(t) {
+        let elem: str = t[1..len(t) - 1]
+        if !is_primitive_type(elem) && check_find_def(cx, elem, "type") < 0 {
+            if is_alpha(elem[0]) && elem != "void" && !check_starts(elem, "hmap[") && !check_starts(elem, "str[") {
+                check_fail_at(cx, pos, "there is no type '{elem}'")
+            } else {
+                check_fail_at(cx, pos, "lists of {elem} are not supported yet")
+            }
+            return "error"
+        }
+        return t
+    }
+    if check_is_map(t) {
+        if t != "hmap[str: i32]" && t != "hmap[str: str]" {
+            check_fail_at(cx, pos, "{t} is not supported yet, only hmap[str: i32] and hmap[str: str]")
+            return "error"
+        }
+        return t
+    }
+    if check_find_def(cx, t, "type") < 0 {
+        if t == "void" {
+            check_fail_at(cx, pos, "void is only for functions that return nothing")
+        } else {
+            check_fail_at(cx, pos, "there is no type '{t}'")
+        }
+        return "error"
+    }
+    return t
+}
+
+// Names that mean something in the generated C
+export fn check_name: void(cx: CheckCtx, pos: i32, name: str) {
+    let reserved: str = " auto char double extern float goto inline int long register restrict return short signed sizeof static struct switch typedef union unsigned volatile while do main bool true false NULL stdin stdout stderr "
+    if reserved.contains(" " + name + " ") || check_starts(name, "__") || check_starts(name, "STKT_") {
+        check_fail_at(cx, pos, "'{name}' is reserved, use another name")
+    }
+}
+
+// Adds a variable to the current block. info: 1 const.
+export fn check_declare: void(cx: CheckCtx, pos: i32, name: str, t: str, info: i32) {
+    check_name(cx, pos, name)
+    let n: i32 = tree_count(cx.var_names)
+    let i: i32 = tree_get(cx.state, state_block())
+    while i < n {
+        if tree_str(cx.var_names, i) == name {
+            check_fail_at(cx, pos, "'{name}' is already defined in this block")
+        }
+        i = i + 1
+    }
+    tree_push_str(cx.var_names, name)
+    tree_push_str(cx.var_types, t)
+    tree_push(cx.var_info, info)
+}
+
+// Number of a variable the current function can see, or -1
+export fn check_find_var: i32(cx: CheckCtx, name: str) {
+    let i: i32 = tree_count(cx.var_names) - 1
+    while i >= tree_get(cx.state, state_floor()) {
+        if tree_str(cx.var_names, i) == name {
+            return i
+        }
+        i = i - 1
+    }
+    return 0 - 1
+}
+
+export fn check_unknown: void(cx: CheckCtx, id: i32, name: str) {
+    let i: i32 = tree_get(cx.state, state_floor()) - 1
+    while i >= 0 {
+        if tree_str(cx.var_names, i) == name {
+            check_fail(cx, id, "'{name}' is outside this function, pass it as a parameter")
+            return
+        }
+        i = i - 1
+    }
+    check_fail(cx, id, "'{name}' is not defined")
+}
+
+// The function behind a name: in a file with an alias its own functions first
+export fn check_find_fn: i32(cx: CheckCtx, name: str) {
+    let alias: str = tree_str(cx.mod_aliases, tree_get(cx.state, state_file()))
+    if len(alias) > 0 {
+        let own: i32 = check_find_def(cx, alias + "." + name, "fn")
+        if own >= 0 {
+            return own
+        }
+    }
+    return check_find_def(cx, name, "fn")
+}
+
+// Type of a function as a value: fn(i32, str) -> bool
+export fn check_fn_type: str(cx: CheckCtx, def: i32) {
+    let params: str = ""
+    let i: i32 = check_def_first(cx, def)
+    let end: i32 = i + check_def_count(cx, def)
+    while i < end {
+        if len(params) > 0 {
+            params = params + ", "
+        }
+        let param_type: str = tree_str(cx.mem_types, i)
+        params = params + param_type
+        i = i + 1
+    }
+    let ret_type: str = tree_str(cx.def_types, def)
+    return "fn(" + params + ") -> " + ret_type
+}
+
+// ---------- Calls ----------
+
+// Compares the arguments with the members first.. of a function or struct.
+// self is the value in front of the dot of p.move(10), or 0.
+export fn check_args: void(cx: CheckCtx, def: i32, name: str, pos: i32, self: i32, self_type: str, args: i32) {
+    let count: i32 = check_def_count(cx, def)
+    let given: i32 = 0
+    if self != 0 {
+        given = 1
+    }
+    let arg: i32 = args
+    while arg != 0 {
+        given = given + 1
+        arg = tree_next(cx, arg)
+    }
+    if given != count {
+        let needed: str = check_plural(count, "argument")
+        check_fail_at(cx, pos, "{name}() needs {needed}, got {given}")
+    }
+    let i: i32 = check_def_first(cx, def)
+    let end: i32 = i + count
+    if self != 0 && i < end {
+        let self_name: str = tree_str(cx.mem_names, i)
+        check_match(cx, tree_str(cx.mem_types, i), self_type, self, "'{self_name}'")
+        i = i + 1
+    }
+    arg = args
+    while arg != 0 {
+        if i < end && given == count {
+            let param_name: str = tree_str(cx.mem_names, i)
+            check_want(cx, tree_str(cx.mem_types, i), arg, "'{param_name}'")
+        } else {
+            let extra: str = check_expr(cx, arg)
+        }
+        i = i + 1
+        arg = tree_next(cx, arg)
+    }
+}
+
+// Arguments of something that is already reported
+export fn check_rest: void(cx: CheckCtx, args: i32) {
+    let arg: i32 = args
+    while arg != 0 {
+        let ignored: str = check_expr(cx, arg)
+        arg = tree_next(cx, arg)
+    }
+}
+
+export fn check_call_def: str(cx: CheckCtx, def: i32, name: str, pos: i32, self: i32, self_type: str, args: i32) {
+    let file: i32 = check_def_file(cx, def)
+    if check_def_kind(cx, def) == check_def_private() && file != tree_get(cx.state, state_file()) {
+        let owner: str = tree_str(cx.mod_paths, file)
+        check_fail_at(cx, pos, "{name}() is private to {owner}, write 'export fn' there to use it here")
+    }
+    check_args(cx, def, name, pos, self, self_type, args)
+    return tree_str(cx.def_types, def)
+}
+
+// Call of a variable that holds a function
+export fn check_call_value: str(cx: CheckCtx, t: str, name: str, pos: i32, args: i32) {
+    if t == "error" {
+        check_rest(cx, args)
+        return "error"
+    }
+    if !check_starts(t, "fn(") {
+        let shown: str = check_show(t)
+        check_fail_at(cx, pos, "'{name}' is {shown}, not a function")
+        check_rest(cx, args)
+        return "error"
+    }
+    let arrow: i32 = 3
+    while t[arrow] != ')' {
+        arrow = arrow + 1
+    }
+    let count: i32 = 0
+    let given: i32 = 0
+    let start: i32 = 3
+    let arg: i32 = args
+    while start < arrow {
+        let end: i32 = start
+        while end < arrow && t[end] != ',' {
+            end = end + 1
+        }
+        count = count + 1
+        if arg != 0 {
+            given = given + 1
+            check_want(cx, t[start..end], arg, "argument {count}")
+            arg = tree_next(cx, arg)
+        }
+        start = end + 2
+    }
+    check_rest(cx, arg)
+    while arg != 0 {
+        given = given + 1
+        arg = tree_next(cx, arg)
+    }
+    if given != count {
+        let needed: str = check_plural(count, "argument")
+        check_fail_at(cx, pos, "{name}() needs {needed}, got {given}")
+    }
+    return t[arrow + 5..len(t)]
+}
+
+export fn check_call: str(cx: CheckCtx, id: i32) {
+    let name: str = tree_text(cx, id)
+    let pos: i32 = tree_pos(cx, id)
+    let args: i32 = tree_a(cx, id)
+    let v: i32 = check_find_var(cx, name)
+    if v >= 0 {
+        return check_call_value(cx, tree_str(cx.var_types, v), name, pos, args)
+    }
+    let def: i32 = check_find_fn(cx, name)
+    if def >= 0 {
+        return check_call_def(cx, def, name, pos, 0, "", args)
+    }
+    def = check_find_def(cx, name, "type")
+    if def >= 0 && check_def_kind(cx, def) == check_def_struct() {
+        check_mark(cx, pos, mark_struct())
+        check_args(cx, def, name, pos, 0, "", args)
+        return name
+    }
+    check_fail_at(cx, pos, "there is no function '{name}'")
+    check_rest(cx, args)
+    return "error"
+}
+
+export fn check_map_method: str(cx: CheckCtx, id: i32, map_type: str) {
+    let name: str = tree_text(cx, id)
+    let pos: i32 = tree_pos(cx, id)
+    let args: i32 = tree_b(cx, id)
+    let value: str = check_map_value(map_type)
+    let count: i32 = 1
+    let result: str = ""
+    if name == "get" { result = value }
+    if name == "has" { result = "bool" }
+    if name == "set" {
+        result = "void"
+        count = 2
+    }
+    if name == "keys" {
+        result = "[str]"
+        count = 0
+    }
+    if len(result) == 0 {
+        check_fail_at(cx, pos, "a map has no '{name}', only get, set, has and keys")
+        check_rest(cx, args)
+        return "error"
+    }
+    if value == "str" {
+        check_mark(cx, pos, mark_map_str())
+    } else {
+        check_mark(cx, pos, mark_map_i32())
+    }
+    let given: i32 = 0
+    let arg: i32 = args
+    while arg != 0 {
+        given = given + 1
+        if given == 1 && count >= 1 {
+            check_want(cx, "str", arg, "the key")
+        }
+        if given == 2 && count == 2 {
+            check_want(cx, value, arg, "the value")
+        }
+        arg = tree_next(cx, arg)
+    }
+    if given != count {
+        let needed: str = check_plural(count, "argument")
+        check_fail_at(cx, pos, "{name}() needs {needed}, got {given}")
+    }
+    return result
+}
+
+export fn check_str_method: str(cx: CheckCtx, id: i32) {
+    let name: str = tree_text(cx, id)
+    let args: i32 = tree_b(cx, id)
+    let count: i32 = 1
+    let result: str = "bool"
+    if name == "trim" {
+        result = "str"
+        count = 0
+    }
+    if name == "split" {
+        result = "[str]"
+    }
+    let given: i32 = 0
+    let arg: i32 = args
+    while arg != 0 {
+        given = given + 1
+        check_want(cx, "str", arg, "the text")
+        arg = tree_next(cx, arg)
+    }
+    if given != count {
+        let needed: str = check_plural(count, "argument")
+        check_fail_at(cx, tree_pos(cx, id), "{name}() needs {needed}, got {given}")
+    }
+    return result
+}
+
+// math.sqrt and friends come from C and need no incl
+export fn check_c_math: i32(name: str) {
+    if name == "pow" {
+        return 2
+    }
+    if name == "sqrt" || name == "floor" || name == "ceil" || name == "sin" || name == "cos" {
+        return 1
+    }
+    return 0
+}
+
+export fn check_method: str(cx: CheckCtx, id: i32) {
+    let name: str = tree_text(cx, id)
+    let pos: i32 = tree_pos(cx, id)
+    let target: i32 = tree_a(cx, id)
+    let args: i32 = tree_b(cx, id)
+
+    // module.function(...)
+    if tree_kind(cx, target) == "name" {
+        let owner: str = tree_text(cx, target)
+        if check_find_var(cx, owner) < 0 {
+            if owner == "math" && check_c_math(name) > 0 {
+                let given: i32 = 0
+                let arg: i32 = args
+                while arg != 0 {
+                    given = given + 1
+                    check_want(cx, "f64", arg, "the argument")
+                    arg = tree_next(cx, arg)
+                }
+                let needed: str = check_plural(check_c_math(name), "argument")
+                if given != check_c_math(name) {
+                    check_fail_at(cx, pos, "{name}() needs {needed}, got {given}")
+                }
+                check_mark(cx, pos, mark_c_math())
+                // Like a number as written, so that it can be stored as f32 too
+                return "#float"
+            }
+            if check_find_def(cx, owner, "alias") >= 0 {
+                let mod_fn: i32 = check_find_def(cx, owner + "." + name, "fn")
+                if mod_fn < 0 {
+                    check_fail_at(cx, pos, "module '{owner}' has no function '{name}'")
+                    check_rest(cx, args)
+                    return "error"
+                }
+                check_mark(cx, pos, mark_module())
+                return check_call_def(cx, mod_fn, name, pos, 0, "", args)
+            }
+        }
+    }
+
+    let t: str = check_expr(cx, target)
+    if t == "error" {
+        check_rest(cx, args)
+        return "error"
+    }
+    if check_is_map(t) && (name == "get" || name == "set" || name == "has" || name == "keys" || check_find_fn(cx, name) < 0) {
+        return check_map_method(cx, id, t)
+    }
+    if name == "trim" || name == "split" || name == "contains" {
+        if check_is_str(t) {
+            check_mark(cx, pos, mark_text())
+            return check_str_method(cx, id)
+        }
+        let shown: str = check_show(t)
+        check_fail_at(cx, pos, "{name}() is for strings but this value is {shown}")
+        check_rest(cx, args)
+        return "error"
+    }
+    // p.move(10) is move(p, 10)
+    let def: i32 = check_find_fn(cx, name)
+    if def < 0 {
+        check_fail_at(cx, pos, "there is no function '{name}'")
+        check_rest(cx, args)
+        return "error"
+    }
+    return check_call_def(cx, def, name, pos, target, t, args)
+}
+
+// ---------- Expressions ----------
+
+// Number of a member of a definition, or -1
+export fn check_find_member: i32(cx: CheckCtx, def: i32, name: str) {
+    let i: i32 = check_def_first(cx, def)
+    let end: i32 = i + check_def_count(cx, def)
+    while i < end {
+        if tree_str(cx.mem_names, i) == name {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+export fn check_member: str(cx: CheckCtx, id: i32) {
+    let name: str = tree_text(cx, id)
+    let pos: i32 = tree_pos(cx, id)
+    let target: i32 = tree_a(cx, id)
+    if tree_kind(cx, target) == "name" {
+        let owner: str = tree_text(cx, target)
+        if check_find_var(cx, owner) < 0 {
+            if check_is_enum(cx, owner) {
+                if check_find_member(cx, check_find_def(cx, owner, "type"), name) < 0 {
+                    check_fail_at(cx, pos, "enum '{owner}' has no '{name}'")
+                }
+                check_mark(cx, pos, mark_enum())
+                return owner
+            }
+            if check_find_def(cx, owner, "alias") >= 0 {
+                check_fail_at(cx, pos, "only functions of module '{owner}' can be used, like {owner}.{name}(...)")
+                return "error"
+            }
+        }
+    }
+    let t: str = check_expr(cx, target)
+    if t == "error" {
+        return "error"
+    }
+    let def: i32 = check_find_def(cx, t, "type")
+    let shown: str = check_show(t)
+    if def < 0 || check_def_kind(cx, def) != check_def_struct() {
+        check_fail_at(cx, pos, "a value of type {shown} has no field '{name}'")
+        return "error"
+    }
+    let member: i32 = check_find_member(cx, def, name)
+    if member < 0 {
+        check_fail_at(cx, pos, "type '{t}' has no field '{name}'")
+        return "error"
+    }
+    return tree_str(cx.mem_types, member)
+}
+
+export fn check_index: str(cx: CheckCtx, id: i32) {
+    let target: i32 = tree_a(cx, id)
+    let t: str = check_expr(cx, target)
+    check_whole(cx, tree_b(cx, id), "an index")
+    if t == "error" {
+        return "error"
+    }
+    if check_is_str(t) {
+        return "char"
+    }
+    if check_starts(t, "array ") {
+        return t[6..len(t)]
+    }
+    if check_is_list(t) {
+        check_mark(cx, tree_pos(cx, id), mark_list())
+        return t[1..len(t) - 1]
+    }
+    let shown: str = check_show(t)
+    check_fail(cx, target, "only lists, arrays and strings have elements but this value is {shown}")
+    return "error"
+}
+
+// 0 as written in the program
+export fn check_is_zero: bool(cx: CheckCtx, id: i32) {
+    let digits: str = tree_text(cx, id)
+    let i: i32 = 0
+    while i < len(digits) {
+        if digits[i] != '0' {
+            return false
+        }
+        i = i + 1
+    }
+    return tree_kind(cx, id) == "int"
+}
+
+export fn check_binary: str(cx: CheckCtx, id: i32) {
+    let op: str = tree_text(cx, id)
+    let left: i32 = tree_a(cx, id)
+    let right: i32 = tree_b(cx, id)
+    let pos: i32 = tree_pos(cx, id)
+    let l: str = check_expr(cx, left)
+    let r: str = check_expr(cx, right)
+    if op == "&&" || op == "||" {
+        let shown_side: str = check_show(l)
+        if l != "bool" && l != "error" {
+            check_fail(cx, left, "'{op}' needs bool but this value is {shown_side}")
+        }
+        shown_side = check_show(r)
+        if r != "bool" && r != "error" {
+            check_fail(cx, right, "'{op}' needs bool but this value is {shown_side}")
+        }
+        return "bool"
+    }
+    let compares: bool = op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">="
+    let result: str = check_number_pair(cx, l, r)
+    let shown_l: str = check_show(l)
+    let shown_r: str = check_show(r)
+    if result == "error" {
+        if compares {
+            return "bool"
+        }
+        return "error"
+    }
+    if op == "==" || op == "!=" {
+        let same: bool = (check_is_str(l) && check_is_str(r)) || (l == "bool" && r == "bool")
+        // Two enums only go together if they are the same
+        let mixed: bool = l != r && check_is_enum(cx, l) && check_is_enum(cx, r)
+        if !same && (len(result) == 0 || mixed) {
+            check_fail_at(cx, pos, "cannot compare {shown_l} with {shown_r}")
+        }
+        return "bool"
+    }
+    if op == "+" && check_is_str(l) && check_is_str(r) {
+        return "str"
+    }
+    if len(result) == 0 {
+        if compares {
+            check_fail_at(cx, pos, "cannot compare {shown_l} with {shown_r}")
+            return "bool"
+        }
+        check_fail_at(cx, pos, "'{op}' does not work on {shown_l} and {shown_r}")
+        return "error"
+    }
+    if compares {
+        return "bool"
+    }
+    if (op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>") && check_int_bits(result) == 0 {
+        check_fail_at(cx, pos, "'{op}' needs whole numbers, not {shown_l} and {shown_r}")
+        return "error"
+    }
+    if (op == "/" || op == "%") && check_int_bits(result) != 0 && check_is_zero(cx, right) {
+        check_fail(cx, right, "division by zero")
+    }
+    return result
+}
+
+export fn check_unary: str(cx: CheckCtx, id: i32) {
+    let op: str = tree_text(cx, id)
+    let operand: i32 = tree_a(cx, id)
+    let t: str = check_expr(cx, operand)
+    let shown: str = check_show(t)
+    if t == "error" {
+        return "error"
+    }
+    if op == "!" {
+        if t != "bool" {
+            check_fail(cx, operand, "'!' needs bool but this value is {shown}")
+        }
+        return "bool"
+    }
+    if t == "char" || check_is_enum(cx, t) {
+        return "i32"
+    }
+    if op == "~" && check_int_bits(t) == 0 {
+        check_fail(cx, operand, "'~' needs a whole number but this value is {shown}")
+        return "error"
+    }
+    if op == "-" && !check_is_number(t) {
+        check_fail(cx, operand, "'-' needs a number but this value is {shown}")
+        return "error"
+    }
+    return t
+}
+
+export fn check_cast: str(cx: CheckCtx, id: i32) {
+    let want: str = check_type(cx, tree_a(cx, id))
+    let t: str = check_expr(cx, tree_b(cx, id))
+    if want == "error" || t == "error" || want == t {
+        return want
+    }
+    let from_ok: bool = check_is_number(t) || t == "char" || t == "bool" || check_is_enum(cx, t)
+    let to_ok: bool = check_is_number(want) || want == "char" || want == "bool"
+    let shown: str = check_show(t)
+    if (!from_ok || !to_ok) && !(check_is_str(want) && check_is_str(t)) {
+        check_fail(cx, tree_b(cx, id), "cannot convert {shown} to {want}")
+    }
+    return want
+}
+
+export fn check_ternary: str(cx: CheckCtx, id: i32) {
+    check_cond(cx, tree_a(cx, id))
+    let l: str = check_expr(cx, tree_b(cx, id))
+    let r: str = check_expr(cx, tree_c(cx, id))
+    if l == r || r == "error" {
+        return l
+    }
+    if l == "error" {
+        return r
+    }
+    if check_is_str(l) && check_is_str(r) {
+        return "str"
+    }
+    let both: str = check_number_pair(cx, l, r)
+    let shown_l: str = check_show(l)
+    let shown_r: str = check_show(r)
+    if len(both) == 0 {
+        check_fail(cx, tree_c(cx, id), "both results must have the same type but these are {shown_l} and {shown_r}")
+        return "error"
+    }
+    return both
+}
+
+// ---------- Functions that end without a value ----------
+
+// Can a 'break' in these statements leave the loop around them? In a match it
+// only leaves the match.
+export fn check_has_break: bool(cx: CheckCtx, first: i32) {
+    let stmt: i32 = first
+    while stmt != 0 {
+        let kind: str = tree_kind(cx, stmt)
+        if kind == "break" {
+            return true
+        }
+        if kind == "block" && check_has_break(cx, tree_a(cx, stmt)) {
+            return true
+        }
+        if kind == "if" {
+            if check_has_break(cx, tree_a(cx, tree_b(cx, stmt))) {
+                return true
+            }
+            let other: i32 = tree_c(cx, stmt)
+            if other != 0 && tree_kind(cx, other) == "block" && check_has_break(cx, tree_a(cx, other)) {
+                return true
+            }
+            // else if: a single statement
+            if other != 0 && tree_kind(cx, other) == "if" && check_has_break(cx, other) {
+                return true
+            }
+        }
+        stmt = tree_next(cx, stmt)
+    }
+    return false
+}
+
+// Does a match always take one of its cases?
+export fn check_is_complete: bool(cx: CheckCtx, id: i32) {
+    let cases: i32 = 0
+    let needed: i32 = 0 - 1
+    let branch: i32 = tree_b(cx, id)
+    while branch != 0 {
+        let target: i32 = tree_a(cx, branch)
+        if target == 0 {
+            return true
+        }
+        cases = cases + 1
+        if tree_kind(cx, target) == "bool" {
+            needed = 2
+        }
+        if tree_kind(cx, target) == "member" {
+            let def: i32 = check_find_def(cx, tree_text(cx, tree_a(cx, target)), "type")
+            if def >= 0 {
+                needed = check_def_count(cx, def)
+            }
+        }
+        branch = tree_next(cx, branch)
+    }
+    return cases == needed
+}
+
+// Do these statements never reach their end? They return, loop forever or exit.
+export fn check_ends: bool(cx: CheckCtx, first: i32) {
+    let stmt: i32 = first
+    while stmt != 0 {
+        let kind: str = tree_kind(cx, stmt)
+        let a: i32 = tree_a(cx, stmt)
+        if kind == "return" {
+            return true
+        }
+        if kind == "expr" && tree_kind(cx, a) == "call" && tree_text(cx, a) == "stkt_exit" {
+            return true
+        }
+        if kind == "while" && tree_kind(cx, a) == "bool" && tree_text(cx, a) == "true" {
+            if !check_has_break(cx, tree_a(cx, tree_b(cx, stmt))) {
+                return true
+            }
+        }
+        if kind == "if" && tree_c(cx, stmt) != 0 && check_ends(cx, tree_a(cx, tree_b(cx, stmt))) {
+            let other: i32 = tree_c(cx, stmt)
+            if tree_kind(cx, other) == "block" {
+                other = tree_a(cx, other)
+            }
+            if check_ends(cx, other) {
+                return true
+            }
+        }
+        if kind == "match" && check_is_complete(cx, stmt) {
+            let all_end: bool = true
+            let branch: i32 = tree_b(cx, stmt)
+            while branch != 0 {
+                let body: i32 = tree_a(cx, tree_b(cx, branch))
+                if !check_ends(cx, body) || check_has_break(cx, body) {
+                    all_end = false
+                }
+                branch = tree_next(cx, branch)
+            }
+            if all_end {
+                return true
+            }
+        }
+        stmt = tree_next(cx, stmt)
+    }
+    return false
+}
+
+// Body of a function or lambda: sees its parameters and nothing around it
+export fn check_body: void(cx: CheckCtx, params: i32, ret_type: str, body: i32) {
+    let defs: i32 = check_enter(cx)
+    let old_floor: i32 = tree_get(cx.state, state_floor())
+    let old_block: i32 = tree_get(cx.state, state_block())
+    let old_loops: i32 = tree_get(cx.state, state_loops())
+    let start: i32 = tree_count(cx.var_names)
+    tree_set(cx.state, state_floor(), start)
+    tree_set(cx.state, state_block(), start)
+    tree_set(cx.state, state_loops(), 0)
+    // The result type is kept as a variable no program can name
+    tree_push_str(cx.var_names, "return")
+    tree_push_str(cx.var_types, ret_type)
+    tree_push(cx.var_info, 0)
+    let param: i32 = params
+    while param != 0 {
+        check_declare(cx, tree_pos(cx, param), tree_text(cx, param), check_type(cx, tree_a(cx, param)), 0)
+        param = tree_next(cx, param)
+    }
+    check_stmts(cx, tree_a(cx, body))
+    check_close(cx, start)
+    tree_set(cx.state, state_floor(), old_floor)
+    tree_set(cx.state, state_block(), old_block)
+    tree_set(cx.state, state_loops(), old_loops)
+    check_leave(cx, defs)
+}
+
+export fn check_ret_type: str(cx: CheckCtx, id: i32) {
+    if tree_text(cx, id) == "void" {
+        return "void"
+    }
+    return check_type(cx, id)
+}
+
+export fn check_lambda: str(cx: CheckCtx, id: i32) {
+    let ret_type: str = check_ret_type(cx, tree_b(cx, id))
+    check_body(cx, tree_a(cx, id), ret_type, tree_c(cx, id))
+    if ret_type != "void" && ret_type != "error" && !check_ends(cx, tree_a(cx, tree_c(cx, id))) {
+        check_fail(cx, id, "this lambda can end without returning a value, it must always return {ret_type}")
+    }
+    let params: str = ""
+    let param: i32 = tree_a(cx, id)
+    while param != 0 {
+        if len(params) > 0 {
+            params = params + ", "
+        }
+        let param_type: str = tree_text(cx, tree_a(cx, param))
+        params = params + param_type
+        param = tree_next(cx, param)
+    }
+    return "fn(" + params + ") -> " + ret_type
+}
+
+// Type of an expression. Reports every mistake in it once.
+export fn check_expr: str(cx: CheckCtx, id: i32) {
+    let kind: str = tree_kind(cx, id)
+    let a: i32 = tree_a(cx, id)
+    if kind == "name" {
+        let name: str = tree_text(cx, id)
+        let v: i32 = check_find_var(cx, name)
+        if v >= 0 {
+            return tree_str(cx.var_types, v)
+        }
+        let def: i32 = check_find_fn(cx, name)
+        if def >= 0 {
+            return check_fn_type(cx, def)
+        }
+        check_unknown(cx, id, name)
+        return "error"
+    }
+    if kind == "int" { return "#int" }
+    if kind == "float" { return "#float" }
+    if kind == "str" { return "str" }
+    if kind == "char" { return "char" }
+    if kind == "bool" { return "bool" }
+    if kind == "binary" { return check_binary(cx, id) }
+    if kind == "call" { return check_call(cx, id) }
+    if kind == "member" { return check_member(cx, id) }
+    if kind == "method" { return check_method(cx, id) }
+    if kind == "index" { return check_index(cx, id) }
+    if kind == "unary" { return check_unary(cx, id) }
+    if kind == "cast" { return check_cast(cx, id) }
+    if kind == "ternary" { return check_ternary(cx, id) }
+    if kind == "lambda" { return check_lambda(cx, id) }
+    if kind == "interp" {
+        let part: i32 = a
+        while part != 0 {
+            check_printable(cx, part)
+            part = tree_next(cx, part)
+        }
+        return "str"
+    }
+    if kind == "range" {
+        check_want(cx, "str", a, "the text before [..]")
+        check_whole(cx, tree_b(cx, id), "the start")
+        check_whole(cx, tree_c(cx, id), "the end")
+        return "str"
+    }
+    if kind == "len" {
+        let measured: str = check_expr(cx, a)
+        let shown_len: str = check_show(measured)
+        if !check_is_str(measured) && !check_is_list(measured) && measured != "error" {
+            check_fail(cx, a, "len() needs a list or a string but this value is {shown_len}")
+        }
+        return "i32"
+    }
+    if kind == "pop" {
+        let popped: str = check_expr(cx, a)
+        let shown_pop: str = check_show(popped)
+        if check_is_list(popped) {
+            return popped[1..len(popped) - 1]
+        }
+        if popped != "error" {
+            check_fail(cx, a, "pop() needs a list but this value is {shown_pop}")
+        }
+        return "error"
+    }
+    if kind == "isok" {
+        let asserted: str = check_expr(cx, a)
+        check_want(cx, "str", tree_b(cx, id), "the message")
+        if asserted == "void" {
+            check_fail(cx, a, "this gives no value to check")
+            return "error"
+        }
+        return asserted
+    }
+    if kind == "or" {
+        let tried: str = check_expr(cx, a)
+        if tried == "void" {
+            check_fail(cx, a, "this gives no value to replace")
+            tried = "error"
+        }
+        check_want(cx, tried, tree_b(cx, id), "the fallback")
+        return tried
+    }
+    if kind == "scan" {
+        if tree_b(cx, id) != 0 {
+            check_want(cx, "str", tree_b(cx, id), "the prompt")
+        }
+        let wanted: str = check_type(cx, a)
+        if wanted != "error" && !is_primitive_type(wanted) {
+            check_fail(cx, a, "a value of type {wanted} cannot be typed in")
+        }
+        return wanted
+    }
+    if kind == "list" {
+        let first_type: str = ""
+        let elem: i32 = a
+        while elem != 0 {
+            first_type = check_expr(cx, elem)
+            elem = tree_next(cx, elem)
+        }
+        check_fail(cx, id, "a list can only be written in a 'let' with its type yet, store it in a variable first")
+        return "error"
+    }
+    check_fail(cx, id, "a map can only be written in a 'let' with its type yet")
+    return "error"
+}
+
+// ---------- Statements ----------
+
+// Removes the variables from start on
+export fn check_close: void(cx: CheckCtx, start: i32) {
+    tree_cut_str(cx.var_names, start)
+    tree_cut_str(cx.var_types, start)
+    tree_cut(cx.var_info, start)
+}
+
+// Entering and leaving a block. The types defined in it are forgotten.
+export fn check_enter: i32(cx: CheckCtx) {
+    tree_set(cx.state, state_depth(), tree_get(cx.state, state_depth()) + 1)
+    return tree_count(cx.def_names)
+}
+
+export fn check_leave: void(cx: CheckCtx, defs: i32) {
+    tree_set(cx.state, state_depth(), tree_get(cx.state, state_depth()) - 1)
+    let i: i32 = defs
+    while i < tree_count(cx.def_names) {
+        tree_set_str(cx.def_names, i, "")
+        i = i + 1
+    }
+}
+
+export fn check_block: void(cx: CheckCtx, block: i32) {
+    let defs: i32 = check_enter(cx)
+    let old_block: i32 = tree_get(cx.state, state_block())
+    let start: i32 = tree_count(cx.var_names)
+    tree_set(cx.state, state_block(), start)
+    check_stmts(cx, tree_a(cx, block))
+    check_close(cx, start)
+    tree_set(cx.state, state_block(), old_block)
+    check_leave(cx, defs)
+}
+
+export fn check_loop_body: void(cx: CheckCtx, block: i32) {
+    let loops: i32 = tree_get(cx.state, state_loops())
+    tree_set(cx.state, state_loops(), loops + 1)
+    check_block(cx, block)
+    tree_set(cx.state, state_loops(), loops)
+}
+
+// Characters in a string literal: \n counts as one
+export fn check_text_size: i32(text: str) {
+    let size: i32 = 0
+    let i: i32 = 1
+    while i < len(text) - 1 {
+        if text[i] == '\\' {
+            i = i + 1
+        }
+        i = i + 1
+        size = size + 1
+    }
+    return size
+}
+
+export fn check_let: void(cx: CheckCtx, id: i32) {
+    let name: str = tree_text(cx, id)
+    let pos: i32 = tree_pos(cx, id)
+    let value: i32 = tree_b(cx, id)
+
+    if tree_a(cx, id) == 0 {
+        if tree_kind(cx, value) == "list" || tree_kind(cx, value) == "map" {
+            check_fail_at(cx, pos, "'{name}' needs a type here, like let {name}: [i32] = []")
+            check_declare(cx, pos, name, "error", 0)
+            return
+        }
+        let inferred: str = check_expr(cx, value)
+        if inferred == "void" {
+            check_fail(cx, value, "this gives no value to store in '{name}'")
+            inferred = "error"
+        }
+        if inferred == "#int" {
+            check_match(cx, "i32", inferred, value, "'{name}'")
+            inferred = "i32"
+        }
+        if inferred == "#float" {
+            inferred = "f32"
+        }
+        check_declare(cx, pos, name, inferred, 0)
+        return
+    }
+
+    let t: str = check_type(cx, tree_a(cx, id))
+    if value != 0 {
+        let kind: str = tree_kind(cx, value)
+        if kind == "list" && check_is_list(t) {
+            check_elems(cx, t[1..len(t) - 1], tree_a(cx, value))
+        }
+        if kind == "map" && !check_is_map(t) && t != "error" {
+            check_fail(cx, value, "'{name}' is {t} but this value is an empty map")
+        }
+        if check_starts(t, "str[") {
+            if kind != "str" {
+                check_fail(cx, value, "only a plain string can fill a {t} yet")
+            } else {
+                let size: i32 = check_text_size(tree_text(cx, value))
+                let room: str = t[4..len(t) - 1]
+                if !check_int_fits_count(size, room) {
+                    check_fail(cx, value, "this text has {size} characters but '{name}' is {t}")
+                }
+            }
+        }
+        if kind == "list" && t == "error" {
+            check_rest(cx, tree_a(cx, value))
+        }
+        if !(kind == "list" && (check_is_list(t) || t == "error")) && kind != "map" && !check_starts(t, "str[") {
+            check_want(cx, t, value, "'{name}'")
+        }
+    }
+    check_declare(cx, pos, name, t, 0)
+}
+
+// Is size at most the number written in room?
+export fn check_int_fits_count: bool(size: i32, room: str) {
+    let limit: i32 = 0
+    let i: i32 = 0
+    while i < len(room) && limit < 100000000 {
+        limit = limit * 10 + (room[i] - '0')
+        i = i + 1
+    }
+    return size <= limit
+}
+
+export fn check_array: void(cx: CheckCtx, id: i32) {
+    let t: str = check_type(cx, tree_a(cx, id))
+    let size: i32 = tree_b(cx, id)
+    let elems: i32 = tree_c(cx, id)
+    let name: str = tree_text(cx, id)
+    check_whole(cx, size, "the size")
+    if check_is_fixed_int(cx, size) && check_fixed_value(cx, size) < 0 {
+        let shown_size: i32 = check_fixed_value(cx, size)
+        check_fail(cx, size, "an array cannot have size {shown_size}")
+    }
+    if elems != 0 {
+        if tree_kind(cx, elems) != "list" {
+            check_fail(cx, elems, "an array can only be filled with a list like [1, 2] yet")
+        } else {
+            check_elems(cx, t, tree_a(cx, elems))
+            if !check_is_fixed_int(cx, size) {
+                check_fail(cx, size, "an array that is filled with a list needs a number as its size")
+            }
+            let count: i32 = 0
+            let elem: i32 = tree_a(cx, elems)
+            while elem != 0 {
+                count = count + 1
+                elem = tree_next(cx, elem)
+            }
+            let room: str = tree_text(cx, size)
+            if tree_kind(cx, size) == "int" && !check_int_fits_count(count, room) {
+                check_fail(cx, elems, "'{name}' has room for {room} but this list has {count}")
+            }
+        }
+    }
+    if t != "error" {
+        t = "array " + t
+    }
+    check_declare(cx, tree_pos(cx, id), name, t, 0)
+}
+
+export fn check_assign: void(cx: CheckCtx, id: i32) {
+    let target: i32 = tree_a(cx, id)
+    let value: i32 = tree_b(cx, id)
+    let kind: str = tree_kind(cx, target)
+
+    // The variable that changes: a in a.b[0] = 1
+    let root: i32 = target
+    while tree_kind(cx, root) == "member" || tree_kind(cx, root) == "index" {
+        root = tree_a(cx, root)
+    }
+    if tree_kind(cx, root) != "name" {
+        check_fail(cx, target, "only a variable, a field or an element can be assigned to")
+        let unused: str = check_expr(cx, value)
+        return
+    }
+    let t: str = check_expr(cx, target)
+    let name: str = tree_text(cx, root)
+    let v: i32 = check_find_var(cx, name)
+    if v < 0 && t != "error" {
+        check_fail(cx, target, "'{name}' cannot be assigned to")
+        t = "error"
+    }
+    if v >= 0 && tree_get(cx.var_info, v) == 1 {
+        check_fail(cx, target, "'{name}' is const and cannot change")
+    }
+    let shown: str = check_show(t)
+    if check_starts(t, "str[") || check_starts(t, "array ") {
+        check_fail(cx, target, "replacing all of {shown} is not supported yet, change its elements instead")
+        t = "error"
+    }
+    let what: str = "'{name}'"
+    if kind == "member" {
+        let field: str = tree_text(cx, target)
+        what = "'{field}'"
+    }
+    if kind == "index" {
+        what = "an element"
+    }
+    check_want(cx, t, value, what)
+}
+
+// A calculation with whole numbers only, such as 2 * 3
+export fn check_is_fixed_int: bool(cx: CheckCtx, id: i32) {
+    let kind: str = tree_kind(cx, id)
+    let op: str = tree_text(cx, id)
+    if kind == "unary" {
+        return op != "!" && check_is_fixed_int(cx, tree_a(cx, id))
+    }
+    // Other divisions are checked while the program runs
+    if kind == "binary" && (op == "/" || op == "%") && tree_kind(cx, tree_b(cx, id)) != "int" {
+        return false
+    }
+    if kind == "binary" && op != "==" && op != "!=" {
+        return check_is_fixed_int(cx, tree_a(cx, id)) && check_is_fixed_int(cx, tree_b(cx, id))
+    }
+    return kind == "int"
+}
+
+// Result of a calculation that check_is_fixed_int accepts
+export fn check_fixed_value: i32(cx: CheckCtx, id: i32) {
+    let text: str = tree_text(cx, id)
+    let value: i32 = 0
+    if tree_kind(cx, id) == "int" {
+        let i: i32 = 0
+        while i < len(text) && value < 100000000 {
+            value = value * 10 + (text[i] - '0')
+            i = i + 1
+        }
+        return value
+    }
+    let l: i32 = check_fixed_value(cx, tree_a(cx, id))
+    if tree_kind(cx, id) == "unary" {
+        if text == "~" {
+            return ~l
+        }
+        return 0 - l
+    }
+    let r: i32 = check_fixed_value(cx, tree_b(cx, id))
+    if text == "+" { return l + r }
+    if text == "-" { return l - r }
+    if text == "*" { return l * r }
+    if (text == "/" || text == "%") && r == 0 { return 0 }
+    if text == "/" { return l / r }
+    if text == "%" { return l % r }
+    if text == "&" { return l & r }
+    if text == "|" { return l | r }
+    if text == "^" { return l ^ r }
+    return 0
+}
+
+// A value known when the program is compiled
+export fn check_is_fixed: bool(cx: CheckCtx, id: i32) {
+    let kind: str = tree_kind(cx, id)
+    if kind == "int" || kind == "char" || kind == "bool" || kind == "str" {
+        return true
+    }
+    if kind == "unary" {
+        return check_is_fixed(cx, tree_a(cx, id))
+    }
+    if kind == "binary" {
+        return check_is_fixed_int(cx, id)
+    }
+    return kind == "member" && tree_kind(cx, tree_a(cx, id)) == "name" && check_is_enum(cx, tree_text(cx, tree_a(cx, id)))
+}
+
+export fn check_match_stmt: void(cx: CheckCtx, id: i32) {
+    let t: str = check_expr(cx, tree_a(cx, id))
+    let shown: str = check_show(t)
+    if check_int_bits(t) == 0 && t != "char" && t != "bool" && t != "error" && !check_is_enum(cx, t) {
+        check_fail(cx, tree_a(cx, id), "match on {shown} is not supported yet, use if and else")
+        t = "error"
+    }
+    if t == "#int" {
+        t = "i32"
+    }
+    let has_default: bool = false
+    let branch: i32 = tree_b(cx, id)
+    while branch != 0 {
+        let target: i32 = tree_a(cx, branch)
+        if target == 0 {
+            if has_default {
+                check_fail(cx, branch, "this match already has a default case")
+            }
+            has_default = true
+        } else {
+            let got: str = check_expr(cx, target)
+            if t == "error" {
+                got = "error"
+            }
+            // An i32 can be compared with the values of an enum, and the other way round
+            if !(check_is_enum(cx, t) && check_int_bits(got) != 0) {
+                check_match(cx, t, got, target, "the matched value")
+            }
+            if got != "error" && !check_is_fixed(cx, target) {
+                check_fail(cx, target, "a case must be a fixed value, not a variable or a calculation")
+            }
+            let earlier: i32 = tree_b(cx, id)
+            while earlier != branch {
+                let other: i32 = tree_a(cx, earlier)
+                let target_kind: str = tree_kind(cx, target)
+                let target_text: str = tree_text(cx, target)
+                if other != 0 && tree_kind(cx, other) == target_kind && target_kind != "unary" && tree_text(cx, other) == target_text {
+                    check_fail(cx, target, "this case is already there")
+                    break
+                }
+                earlier = tree_next(cx, earlier)
+            }
+        }
+        check_block(cx, tree_b(cx, branch))
+        branch = tree_next(cx, branch)
+    }
+}
+
+export fn check_return: void(cx: CheckCtx, id: i32) {
+    let value: i32 = tree_a(cx, id)
+    let v: i32 = check_find_var(cx, "return")
+    if v < 0 {
+        check_fail(cx, id, "'return' only works in a function")
+        if value != 0 {
+            let unused: str = check_expr(cx, value)
+        }
+        return
+    }
+    let want: str = tree_str(cx.var_types, v)
+    if value == 0 {
+        if want != "void" && want != "error" {
+            check_fail(cx, id, "this function returns {want}, add a value")
+        }
+        return
+    }
+    if want == "void" {
+        let given: str = check_expr(cx, value)
+        if given != "error" {
+            check_fail(cx, value, "this function returns nothing, so 'return' takes no value")
+        }
+        return
+    }
+    check_want(cx, want, value, "the result")
+}
+
+export fn check_forin: void(cx: CheckCtx, id: i32) {
+    let defs: i32 = check_enter(cx)
+    let coll: i32 = tree_a(cx, id)
+    let t: str = check_expr(cx, coll)
+    let elem: str = "error"
+    let shown: str = check_show(t)
+    if check_is_list(t) {
+        elem = t[1..len(t) - 1]
+    }
+    if check_is_map(t) {
+        if check_map_value(t) == "str" {
+            check_mark(cx, tree_pos(cx, id), mark_map_str())
+        } else {
+            check_mark(cx, tree_pos(cx, id), mark_map_i32())
+        }
+        elem = "str"
+    }
+    if elem == "error" && t != "error" {
+        check_fail(cx, coll, "only lists and maps can be looped over but this value is {shown}")
+    }
+    // The variable lives in the same block as the body
+    let old_block: i32 = tree_get(cx.state, state_block())
+    let loops: i32 = tree_get(cx.state, state_loops())
+    let start: i32 = tree_count(cx.var_names)
+    tree_set(cx.state, state_block(), start)
+    tree_set(cx.state, state_loops(), loops + 1)
+    check_declare(cx, tree_pos(cx, id), tree_text(cx, id), elem, 0)
+    check_stmts(cx, tree_a(cx, tree_b(cx, id)))
+    check_close(cx, start)
+    tree_set(cx.state, state_block(), old_block)
+    tree_set(cx.state, state_loops(), loops)
+    check_leave(cx, defs)
+}
+
+export fn check_for: void(cx: CheckCtx, id: i32) {
+    let old_block: i32 = tree_get(cx.state, state_block())
+    let start: i32 = tree_count(cx.var_names)
+    tree_set(cx.state, state_block(), start)
+    check_stmt(cx, tree_a(cx, id))
+    let cond: i32 = tree_b(cx, id)
+    check_cond(cx, cond)
+    check_stmt(cx, tree_next(cx, cond))
+    check_loop_body(cx, tree_c(cx, id))
+    check_close(cx, start)
+    tree_set(cx.state, state_block(), old_block)
+}
+
+export fn check_stmts: void(cx: CheckCtx, first: i32) {
+    let stmt: i32 = first
+    while stmt != 0 {
+        check_stmt(cx, stmt)
+        stmt = tree_next(cx, stmt)
+    }
+}
+
+export fn check_stmt: void(cx: CheckCtx, id: i32) {
+    let kind: str = tree_kind(cx, id)
+    let a: i32 = tree_a(cx, id)
+    let b: i32 = tree_b(cx, id)
+    let c: i32 = tree_c(cx, id)
+    if kind == "let" { check_let(cx, id) }
+    if kind == "array" { check_array(cx, id) }
+    if kind == "assign" { check_assign(cx, id) }
+    if kind == "onscreen" { check_printable(cx, a) }
+    if kind == "return" { check_return(cx, id) }
+    if kind == "match" { check_match_stmt(cx, id) }
+    if kind == "forin" { check_forin(cx, id) }
+    if kind == "for" { check_for(cx, id) }
+    if kind == "block" { check_block(cx, id) }
+    if kind == "expr" {
+        let unused: str = check_expr(cx, a)
+    }
+    if kind == "const" {
+        let name: str = tree_text(cx, id)
+        let t: str = check_type(cx, a)
+        check_want(cx, t, b, "'{name}'")
+        check_declare(cx, tree_pos(cx, id), name, t, 1)
+    }
+    if kind == "append" {
+        let list_type: str = check_expr(cx, a)
+        let shown: str = check_show(list_type)
+        if check_is_list(list_type) {
+            check_want(cx, list_type[1..len(list_type) - 1], b, "an element")
+        } else {
+            let added: str = check_expr(cx, b)
+            if list_type != "error" {
+                check_fail(cx, a, "append() needs a list but this value is {shown}")
+            }
+        }
+    }
+    if kind == "if" {
+        check_cond(cx, a)
+        check_block(cx, b)
+        if c != 0 {
+            check_stmt(cx, c)
+        }
+    }
+    if kind == "while" {
+        check_cond(cx, a)
+        check_loop_body(cx, b)
+    }
+    if kind == "loop" {
+        check_whole(cx, a, "the number of rounds")
+        if b != 0 {
+            check_whole(cx, b, "the step")
+        }
+        check_loop_body(cx, c)
+    }
+    if (kind == "break" || kind == "continue") && tree_get(cx.state, state_loops()) == 0 {
+        check_fail(cx, id, "'{kind}' only works in a loop")
+    }
+    // A type inside a block is known from here on
+    if kind == "struct" || kind == "enum" {
+        if tree_get(cx.state, state_depth()) > 0 {
+            check_collect_type(cx, id)
+        }
+        check_members(cx, id)
+    }
+    if kind == "fn" {
+        let ret_type: str = check_ret_type(cx, b)
+        check_body(cx, a, ret_type, c)
+        if ret_type != "void" && ret_type != "error" && !check_ends(cx, tree_a(cx, c)) {
+            let fn_name: str = tree_text(cx, id)
+            check_fail(cx, id, "{fn_name}() can end without returning a value, it must always return {ret_type}")
+        }
+    }
+    if kind == "export" && a != 0 {
+        check_stmt(cx, a)
+    }
+    if kind == "export" && a == 0 {
+        let exported: str = tree_text(cx, id)
+        if check_find_fn(cx, exported) < 0 && check_find_def(cx, exported, "type") < 0 && check_find_var(cx, exported) < 0 {
+            check_unknown(cx, id, exported)
+        }
+    }
+}
+
+// ---------- Collecting definitions ----------
+
+export fn check_add_def: void(cx: CheckCtx, pos: i32, name: str, t: str, kind: i32, first: i32) {
+    let is_fn: bool = kind == check_def_fn() || kind == check_def_private()
+    if (is_fn && check_find_def(cx, name, "fn") >= 0) || (kind != check_def_alias() && check_find_def(cx, name, "type") >= 0) {
+        check_fail_at(cx, pos, "'{name}' is already defined")
+    }
+    tree_push_str(cx.def_names, name)
+    tree_push_str(cx.def_types, t)
+    tree_push(cx.def_info, kind)
+    tree_push(cx.def_info, first)
+    tree_push(cx.def_info, tree_count(cx.mem_names) - first)
+    tree_push(cx.def_info, tree_get(cx.state, state_file()))
+}
+
+export fn check_add_member: void(cx: CheckCtx, name: str, t: str) {
+    tree_push_str(cx.mem_names, name)
+    tree_push_str(cx.mem_types, t)
+}
+
+export fn check_collect_type: void(cx: CheckCtx, id: i32) {
+    let name: str = tree_text(cx, id)
+    let pos: i32 = tree_pos(cx, id)
+    let first: i32 = tree_count(cx.mem_names)
+    let kind: i32 = check_def_enum()
+    let item: i32 = tree_a(cx, id)
+    check_name(cx, pos, name)
+    if is_primitive_type(name) || name == "void" {
+        check_fail_at(cx, pos, "'{name}' is reserved, use another name")
+    }
+    if tree_kind(cx, id) == "struct" {
+        kind = check_def_struct()
+    }
+    while item != 0 {
+        let item_type: str = name
+        if kind == check_def_struct() {
+            item_type = tree_text(cx, tree_a(cx, item))
+        }
+        check_add_member(cx, tree_text(cx, item), item_type)
+        item = tree_next(cx, item)
+    }
+    check_add_def(cx, pos, name, name, kind, first)
+}
+
+// Fields and variants: each once, with a known type
+export fn check_members: void(cx: CheckCtx, id: i32) {
+    let item: i32 = tree_a(cx, id)
+    let owner: str = tree_text(cx, id)
+    while item != 0 {
+        let name: str = tree_text(cx, item)
+        let earlier: i32 = tree_a(cx, id)
+        while earlier != item {
+            if tree_text(cx, earlier) == name {
+                check_fail(cx, item, "'{owner}' already has '{name}'")
+                break
+            }
+            earlier = tree_next(cx, earlier)
+        }
+        if tree_kind(cx, item) == "field" {
+            check_name(cx, tree_pos(cx, item), name)
+            let field_type: str = check_type(cx, tree_a(cx, item))
+            if check_starts(field_type, "str[") {
+                check_fail(cx, tree_a(cx, item), "a field of type {field_type} is not supported yet")
+            }
+            let field_def: i32 = check_find_def(cx, field_type, "type")
+            if field_type == owner {
+                check_fail(cx, tree_a(cx, item), "'{owner}' cannot contain itself, use a list: [{owner}]")
+            } else if field_def > check_find_def(cx, owner, "type") && check_def_kind(cx, field_def) == check_def_struct() {
+                check_fail(cx, tree_a(cx, item), "'{field_type}' must be defined above '{owner}' to be a field of it")
+            }
+        }
+        item = tree_next(cx, item)
+    }
+}
+
+export fn check_collect_fn: void(cx: CheckCtx, id: i32, is_exported: bool) {
+    let name: str = tree_text(cx, id)
+    let first: i32 = tree_count(cx.mem_names)
+    let kind: i32 = check_def_private()
+    if is_exported {
+        kind = check_def_fn()
+    }
+    check_name(cx, tree_pos(cx, id), name)
+    let param: i32 = tree_a(cx, id)
+    while param != 0 {
+        check_add_member(cx, tree_text(cx, param), tree_text(cx, tree_a(cx, param)))
+        param = tree_next(cx, param)
+    }
+    let alias: str = tree_str(cx.mod_aliases, tree_get(cx.state, state_file()))
+    let full_name: str = name
+    if len(alias) > 0 {
+        full_name = alias + "." + name
+    }
+    check_add_def(cx, tree_pos(cx, id), full_name, tree_text(cx, tree_b(cx, id)), kind, first)
+}
+
+// Functions of the runtime: name, result type and parameter types
+export fn check_builtin: void(cx: CheckCtx, spec: str) {
+    let first: i32 = tree_count(cx.mem_names)
+    let n: i32 = len(spec)
+    let start: i32 = 0
+    let word: i32 = 0
+    let name: str = ""
+    let ret_type: str = ""
+    while start < n {
+        let end: i32 = start
+        while end < n && spec[end] != ' ' {
+            end = end + 1
+        }
+        let text: str = spec[start..end]
+        if word == 0 { name = text }
+        if word == 1 { ret_type = text }
+        if word > 1 { check_add_member(cx, text, text) }
+        word = word + 1
+        start = end + 1
+    }
+    check_add_def(cx, 0, name, ret_type, check_def_fn(), first)
+}
+
+export fn check_builtins: void(cx: CheckCtx) {
+    check_builtin(cx, "stkt_file_exists bool str")
+    check_builtin(cx, "stkt_file_write bool str str")
+    check_builtin(cx, "stkt_file_read str str")
+    check_builtin(cx, "stkt_file_append bool str str")
+    check_builtin(cx, "stkt_file_size i32 str")
+    check_builtin(cx, "stkt_args_count i32")
+    check_builtin(cx, "stkt_get_args [str]")
+    check_builtin(cx, "stkt_get_env str str")
+    check_builtin(cx, "stkt_system i32 str")
+    check_builtin(cx, "stkt_exe_dir str")
+    check_builtin(cx, "stkt_exit void i32")
+    check_builtin(cx, "__stkt_set_err void")
+    check_builtin(cx, "__stkt_clear_err void")
+    check_builtin(cx, "stkt_time_now_ms i64")
+    check_builtin(cx, "stkt_time_now_us i64")
+    check_builtin(cx, "stkt_time_sleep_ms void i32")
+    check_builtin(cx, "stkt_http_get i32 str")
+    check_builtin(cx, "stkt_http_post i32 str str str")
+    check_builtin(cx, "stkt_http_status i32 i32")
+    check_builtin(cx, "stkt_http_body str i32")
+    check_builtin(cx, "stkt_http_close void i32")
+    check_builtin(cx, "stkt_net_set_header bool str str")
+    check_builtin(cx, "stkt_net_clear_headers void")
+    check_builtin(cx, "stkt_net_set_timeout void i32")
+    check_builtin(cx, "stkt_net_error str")
+    check_builtin(cx, "stkt_ws_connect i32 str")
+    check_builtin(cx, "stkt_ws_send bool i32 str")
+    check_builtin(cx, "stkt_ws_recv str i32 i32")
+    check_builtin(cx, "stkt_ws_is_open bool i32")
+    check_builtin(cx, "stkt_ws_close void i32")
+    check_builtin(cx, "stkt_arena_create i64 i32")
+    check_builtin(cx, "stkt_arena_alloc_str str i64 str")
+    check_builtin(cx, "stkt_arena_reset void i64")
+    check_builtin(cx, "stkt_arena_destroy void i64")
+}
+
+// ---------- Files ----------
+
+// The same context, looking at another file
+export fn check_in_file: CheckCtx(cx: CheckCtx, file: i32) {
+    tree_set(cx.state, state_file(), file)
+    return CheckCtx(tree_str(cx.mod_srcs, file), tree_str(cx.mod_paths, file), cx.nodes, cx.texts, cx.errs, cx.state, cx.def_names, cx.def_types, cx.def_info, cx.mem_names, cx.mem_types, cx.var_names, cx.var_types, cx.var_info, cx.mod_paths, cx.mod_srcs, cx.mod_aliases, cx.mod_roots, cx.mod_starts, cx.marks)
+}
+
+// Reads a file and everything it includes, and collects the definitions
+export fn check_load: void(cx: CheckCtx, path: str, alias: str) {
+    let file: i32 = tree_count(cx.mod_paths)
+    tree_push_str(cx.mod_paths, path)
+    tree_push_str(cx.mod_srcs, read_text(path))
+    tree_push_str(cx.mod_aliases, alias)
+    tree_push(cx.mod_starts, tree_size(cx.marks))
+    let code: str = tree_str(cx.mod_srcs, file)
+    let size: i32 = len(code)
+    while size >= 0 {
+        tree_push(cx.marks, 0)
+        size = size - 1
+    }
+    let here: CheckCtx = check_in_file(cx, file)
+    let root: i32 = build_tree(here)
+    tree_push(cx.mod_roots, root)
+
+    let stmt: i32 = tree_a(here, root)
+    while stmt != 0 {
+        let decl: i32 = stmt
+        let is_exported: bool = false
+        if tree_kind(here, stmt) == "export" && tree_a(here, stmt) != 0 {
+            decl = tree_a(here, stmt)
+            is_exported = true
+        }
+        let kind: str = tree_kind(here, decl)
+        if kind == "fn" {
+            check_collect_fn(here, decl, is_exported || check_export_later(here, root, tree_text(here, decl)))
+        }
+        if kind == "struct" || kind == "enum" {
+            check_collect_type(here, decl)
+        }
+        if kind == "incl" {
+            check_incl(here, decl)
+            tree_set(here.state, state_file(), file)
+        }
+        stmt = tree_next(here, stmt)
+    }
+}
+
+// Is there an "export name" on its own in the file?
+export fn check_export_later: bool(cx: CheckCtx, root: i32, name: str) {
+    let stmt: i32 = tree_a(cx, root)
+    while stmt != 0 {
+        if tree_kind(cx, stmt) == "export" && tree_a(cx, stmt) == 0 && tree_text(cx, stmt) == name {
+            return true
+        }
+        stmt = tree_next(cx, stmt)
+    }
+    return false
+}
+
+export fn check_incl: void(cx: CheckCtx, id: i32) {
+    let raw: str = tree_text(cx, id)
+    let alias: str = ""
+    if tree_a(cx, id) != 0 {
+        alias = tree_text(cx, tree_a(cx, id))
+        check_add_def(cx, tree_pos(cx, id), alias, "", check_def_alias(), tree_count(cx.mem_names))
+    }
+    let path: str = clean_module_path(raw)
+    if !file_exists(path) {
+        check_fail(cx, id, "there is no module {raw}")
+        tree_set(cx.state, state_stop(), 1)
+        return
+    }
+    let n: i32 = tree_count(cx.mod_paths)
+    let i: i32 = 0
+    while i < n {
+        if tree_str(cx.mod_paths, i) == path && tree_str(cx.mod_aliases, i) == alias {
+            return
+        }
+        i = i + 1
+    }
+    check_load(cx, path, alias)
+}
+
+// Checks a program and prints its mistakes, at most 20. Returns how many there are.
+// The three lists are filled for the code generator.
+export fn check_program: i32(path: str, mod_paths: [str], mod_starts: [i32], marks: [i32]) {
+    let nodes: [i32] = []
+    let texts: [str] = []
+    let errs: [str] = []
+    let state: [i32] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let def_names: [str] = []
+    let def_types: [str] = []
+    let def_info: [i32] = []
+    let mem_names: [str] = []
+    let mem_types: [str] = []
+    let var_names: [str] = []
+    let var_types: [str] = []
+    let var_info: [i32] = []
+    let mod_srcs: [str] = []
+    let mod_aliases: [str] = []
+    let mod_roots: [i32] = []
+    let cx: CheckCtx = CheckCtx("", path, nodes, texts, errs, state, def_names, def_types, def_info, mem_names, mem_types, var_names, var_types, var_info, mod_paths, mod_srcs, mod_aliases, mod_roots, mod_starts, marks)
+    // Node 0 means "none"
+    let none: i32 = tree_new(cx, "none", 0, "")
+    check_builtins(cx)
+    check_load(cx, path, "")
+
+    // With a syntax error or a missing module the rest would be guesswork
+    if tree_get(state, state_stop()) == 0 {
+        let file: i32 = len(mod_paths) - 1
+        while file >= 0 {
+            let here: CheckCtx = check_in_file(cx, file)
+            check_close(cx, 0)
+            check_stmts(here, tree_a(here, tree_get(mod_roots, file)))
+            file = file - 1
+        }
+    }
+
+    let total: i32 = len(errs)
+    let i: i32 = 0
+    while i < total && i < 20 {
+        let shown: str = errs[i]
+        onscreen shown
+        i = i + 1
+    }
+    if total > 20 {
+        let rest: i32 = total - 20
+        onscreen "... and {rest} more"
+    }
+    if total > 0 {
+        let count: str = check_plural(total, "error")
+        onscreen count
+    }
+    return total
+}

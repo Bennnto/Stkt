@@ -36,7 +36,19 @@ export fn skip_whitespace: i32(src: str, start: i32) {
                     p = p + 1
                 }
             } else {
-                return p
+                if ch == '/' && p + 1 < n && src[p + 1] == '*' {
+                    let close: i32 = p + 2
+                    while close + 1 < n && !(src[close] == '*' && src[close + 1] == '/') {
+                        close = close + 1
+                    }
+                    if close + 1 >= n {
+                        // Never closed: next_token reports it
+                        return p
+                    }
+                    p = close + 2
+                } else {
+                    return p
+                }
             }
         }
     }
@@ -107,7 +119,7 @@ export fn check_keyword: TokenKind(word: str) {
     if word == "false" {
         return TokenKind.TokFalse
     }
-    if word == "type" {
+    if word == "type" || word == "struct" {
         return TokenKind.TokType
     }
     if word == "enum" {
@@ -140,9 +152,10 @@ export fn check_keyword: TokenKind(word: str) {
 export fn next_token: Token(src: str, start: i32) {
     let p: i32 = skip_whitespace(src, start)
     let n: i32 = len(src)
+    let at: i32 = p
 
     if p >= n {
-        return Token(TokenKind.TokEof, 0, 0.0, "", p, 1)
+        return Token(TokenKind.TokEof, 0, 0.0, "", p, at)
     }
 
     let ch: char = src[p]
@@ -161,27 +174,29 @@ export fn next_token: Token(src: str, start: i32) {
                 p = p + 1
             }
         }
-        if p < n && src[p] == quote_char {
-            p = p + 1
+        if p >= n {
+            return Token(TokenKind.TokUnknown, 0, 0.0, "a string that is never closed", n, at)
         }
+        p = p + 1
         let str_literal: str = src[str_start..p]
-        return Token(TokenKind.TokStr, 0, 0.0, str_literal, p, 1)
+        return Token(TokenKind.TokStr, 0, 0.0, str_literal, p, at)
     }
     if ch == chr_char {
         let chr_start: i32 = p
         p = p + 1
-        while p < n && src[p] != chr_char {
+        while p < n && src[p] != chr_char && src[p] != '\n' {
             if src[p] == esc_char && p + 1 < n {
                 p = p + 2
             } else {
                 p = p + 1
             }
         }
-        if p < n && src[p] == chr_char {
-            p = p + 1
+        if p >= n || src[p] != chr_char {
+            return Token(TokenKind.TokUnknown, 0, 0.0, "a character that is never closed", n, at)
         }
+        p = p + 1
         let chr_literal: str = src[chr_start..p]
-        return Token(TokenKind.TokChar, 0, 0.0, chr_literal, p, 1)
+        return Token(TokenKind.TokChar, 0, 0.0, chr_literal, p, at)
     }
 
     // Number literals (integer and float)
@@ -206,10 +221,17 @@ export fn next_token: Token(src: str, start: i32) {
             let f_num: f32 = (f32)num
             let fval: f32 = f_num + frac
             let float_str: str = src[num_start..p]
-            return Token(TokenKind.TokFloat, 0, fval, float_str, p, 1)
+            return Token(TokenKind.TokFloat, 0, fval, float_str, p, at)
+        }
+        if p < n && is_alpha(src[p]) {
+            while p < n && (is_alpha(src[p]) || is_digit(src[p])) {
+                p = p + 1
+            }
+            let not_num: str = src[num_start..p]
+            return Token(TokenKind.TokUnknown, 0, 0.0, "'" + not_num + "', which is not a number", p, at)
         }
         let num_str: str = src[num_start..p]
-        return Token(TokenKind.TokInt, num, 0.0, num_str, p, 1)
+        return Token(TokenKind.TokInt, num, 0.0, num_str, p, at)
     }
     // Identifiers and keywords
     if is_alpha(ch) {
@@ -220,45 +242,104 @@ export fn next_token: Token(src: str, start: i32) {
         let word: str = src[word_start..p]
         if word == "isok" && p < n && src[p] == '?' {
             p = p + 1
-            return Token(TokenKind.TokIsok, 0, 0.0, "isok" + "?", p , 1)
+            return Token(TokenKind.TokIsok, 0, 0.0, "isok" + "?", p, at)
         }
 
         let kind: TokenKind = check_keyword(word)
-        return Token(kind, 0, 0.0, word, p, 1)
+        return Token(kind, 0, 0.0, word, p, at)
     }
 
     // Two-character operators (==, !=, <=, >=, &&, ||)
     if p + 1 < n {
         let next_ch: char = src[p + 1]
-        if ch == '=' && next_ch == '=' { return Token(TokenKind.TokEq, 0, 0.0, "==", p + 2, 1) }
-        if ch == '!' && next_ch == '=' { return Token(TokenKind.TokNe, 0, 0.0, "!=", p + 2, 1) }
-        if ch == '<' && next_ch == '=' { return Token(TokenKind.TokLe, 0, 0.0, "<=", p + 2, 1) }
-        if ch == '>' && next_ch == '=' { return Token(TokenKind.TokGe, 0, 0.0, ">=", p + 2, 1) }
-        if ch == '&' && next_ch == '&' { return Token(TokenKind.TokAnd, 0, 0.0, "&&", p + 2, 1) }
-        if ch == '|' && next_ch == '|' { return Token(TokenKind.TokOr, 0, 0.0, "||", p + 2, 1) }
+        if ch == '=' && next_ch == '=' { return Token(TokenKind.TokEq, 0, 0.0, "==", p + 2, at) }
+        if ch == '!' && next_ch == '=' { return Token(TokenKind.TokNe, 0, 0.0, "!=", p + 2, at) }
+        if ch == '<' && next_ch == '=' { return Token(TokenKind.TokLe, 0, 0.0, "<=", p + 2, at) }
+        if ch == '>' && next_ch == '=' { return Token(TokenKind.TokGe, 0, 0.0, ">=", p + 2, at) }
+        if ch == '&' && next_ch == '&' { return Token(TokenKind.TokAnd, 0, 0.0, "&&", p + 2, at) }
+        if ch == '<' && next_ch == '<' { return Token(TokenKind.TokShl, 0, 0.0, "<<", p + 2, at) }
+        if ch == '>' && next_ch == '>' { return Token(TokenKind.TokShr, 0, 0.0, ">>", p + 2, at) }
+        if ch == '/' && next_ch == '*' { return Token(TokenKind.TokUnknown, 0, 0.0, "a comment that is never closed", n, at) }
+        if ch == '|' && next_ch == '|' { return Token(TokenKind.TokOr, 0, 0.0, "||", p + 2, at) }
     }
 
     // Single-character symbols
-    if ch == '+' { return Token(TokenKind.TokPlus, 0, 0.0, "+", p + 1, 1) }
-    if ch == '-' { return Token(TokenKind.TokMinus, 0, 0.0, "-", p + 1, 1) }
-    if ch == '*' { return Token(TokenKind.TokStar, 0, 0.0, "*", p + 1, 1) }
-    if ch == '/' { return Token(TokenKind.TokSlash, 0, 0.0, "/", p + 1, 1) }
-    if ch == '=' { return Token(TokenKind.TokAssign, 0, 0.0, "=", p + 1, 1) }
-    if ch == '<' { return Token(TokenKind.TokLt, 0, 0.0, "<", p + 1, 1) }
-    if ch == '>' { return Token(TokenKind.TokGt, 0, 0.0, ">", p + 1, 1) }
-    if ch == '!' { return Token(TokenKind.TokNot, 0, 0.0, "!", p + 1, 1) }
-    if ch == ':' { return Token(TokenKind.TokColon, 0, 0.0, ":", p + 1, 1) }
-    if ch == ',' { return Token(TokenKind.TokComma, 0, 0.0, ",", p + 1, 1) }
-    if ch == ';' { return Token(TokenKind.TokSemicolon, 0, 0.0, ";", p + 1, 1) }
-    if ch == '(' { return Token(TokenKind.TokLParen, 0, 0.0, "(", p + 1, 1) }
-    if ch == ')' { return Token(TokenKind.TokRParen, 0, 0.0, ")", p + 1, 1) }
-    if ch == '{' { return Token(TokenKind.TokLBrace, 0, 0.0, "{", p + 1, 1) }
-    if ch == '}' { return Token(TokenKind.TokRBrace, 0, 0.0, "}", p + 1, 1) }
-    if ch == '[' { return Token(TokenKind.TokLBracket, 0, 0.0, "[", p + 1, 1) }
-    if ch == ']' { return Token(TokenKind.TokRBracket, 0, 0.0, "]", p + 1, 1) }
-    if ch == '?' { return Token(TokenKind.TokQuestion, 0, 0.0, "?", p + 1, 1) }
-    if ch == '.' { return Token(TokenKind.TokDot, 0, 0.0, ".", p + 1, 1)}
-    if ch == '_' { return Token(TokenKind.TokDefault, 0, 0.0, "_", p + 1, 1) }
+    if ch == '+' { return Token(TokenKind.TokPlus, 0, 0.0, "+", p + 1, at) }
+    if ch == '-' { return Token(TokenKind.TokMinus, 0, 0.0, "-", p + 1, at) }
+    if ch == '*' { return Token(TokenKind.TokStar, 0, 0.0, "*", p + 1, at) }
+    if ch == '/' { return Token(TokenKind.TokSlash, 0, 0.0, "/", p + 1, at) }
+    if ch == '=' { return Token(TokenKind.TokAssign, 0, 0.0, "=", p + 1, at) }
+    if ch == '<' { return Token(TokenKind.TokLt, 0, 0.0, "<", p + 1, at) }
+    if ch == '>' { return Token(TokenKind.TokGt, 0, 0.0, ">", p + 1, at) }
+    if ch == '!' { return Token(TokenKind.TokNot, 0, 0.0, "!", p + 1, at) }
+    if ch == ':' { return Token(TokenKind.TokColon, 0, 0.0, ":", p + 1, at) }
+    if ch == ',' { return Token(TokenKind.TokComma, 0, 0.0, ",", p + 1, at) }
+    if ch == ';' { return Token(TokenKind.TokSemicolon, 0, 0.0, ";", p + 1, at) }
+    if ch == '(' { return Token(TokenKind.TokLParen, 0, 0.0, "(", p + 1, at) }
+    if ch == ')' { return Token(TokenKind.TokRParen, 0, 0.0, ")", p + 1, at) }
+    if ch == '{' { return Token(TokenKind.TokLBrace, 0, 0.0, "{", p + 1, at) }
+    if ch == '}' { return Token(TokenKind.TokRBrace, 0, 0.0, "}", p + 1, at) }
+    if ch == '[' { return Token(TokenKind.TokLBracket, 0, 0.0, "[", p + 1, at) }
+    if ch == ']' { return Token(TokenKind.TokRBracket, 0, 0.0, "]", p + 1, at) }
+    if ch == '?' { return Token(TokenKind.TokQuestion, 0, 0.0, "?", p + 1, at) }
+    if ch == '.' { return Token(TokenKind.TokDot, 0, 0.0, ".", p + 1, at)}
+    if ch == '%' { return Token(TokenKind.TokPercent, 0, 0.0, "%", p + 1, at) }
+    if ch == '&' { return Token(TokenKind.TokAmp, 0, 0.0, "&", p + 1, at) }
+    if ch == '|' { return Token(TokenKind.TokPipe, 0, 0.0, "|", p + 1, at) }
+    if ch == '^' { return Token(TokenKind.TokCaret, 0, 0.0, "^", p + 1, at) }
+    if ch == '~' { return Token(TokenKind.TokTilde, 0, 0.0, "~", p + 1, at) }
 
-    return Token(TokenKind.TokEof, 0, 0.0, "", p + 1, 1)
+    let found: str = src[p..p + 1]
+    return Token(TokenKind.TokUnknown, 0, 0.0, "'" + found + "'", p + 1, at)
+}
+
+// How a token is named in an error message
+export fn token_name: str(tok: Token) {
+    if tok.kind == TokenKind.TokEof {
+        return "the end of the file"
+    }
+    if tok.kind == TokenKind.TokUnknown || tok.kind == TokenKind.TokStr || tok.kind == TokenKind.TokChar {
+        return tok.text
+    }
+    return "'" + tok.text + "'"
+}
+
+// A name or a keyword, as opposed to punctuation
+export fn is_word: bool(text: str) {
+    return len(text) > 0 && is_alpha(text[0])
+}
+
+// Can a value start with this token?
+export fn starts_value: bool(kind: TokenKind) {
+    if kind == TokenKind.TokIdent || kind == TokenKind.TokInt || kind == TokenKind.TokFloat || kind == TokenKind.TokStr || kind == TokenKind.TokChar {
+        return true
+    }
+    if kind == TokenKind.TokTrue || kind == TokenKind.TokFalse || kind == TokenKind.TokLParen || kind == TokenKind.TokLBracket || kind == TokenKind.TokLambda {
+        return true
+    }
+    if kind == TokenKind.TokNot || kind == TokenKind.TokMinus || kind == TokenKind.TokTilde {
+        return true
+    }
+    return kind == TokenKind.TokLen || kind == TokenKind.TokPop || kind == TokenKind.TokOnkey
+}
+
+// Is the text between two braces in a string an expression to fill in?
+export fn is_valid_interp_var: bool(var_expr: str) {
+    let vn: i32 = len(var_expr)
+    if vn == 0 {
+        return false
+    }
+    let has_operand: bool = false
+    let k: i32 = 0
+    while k < vn {
+        let ch: char = var_expr[k]
+        if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == ' ' || ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '(' || ch == ')') {
+            return false
+        }
+        if is_alpha(ch) || is_digit(ch) {
+            has_operand = true
+        }
+        k = k + 1
+    }
+    return has_operand
 }

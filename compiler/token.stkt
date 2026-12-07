@@ -61,7 +61,15 @@ enum TokenKind {
     TokSync,
     TokExport,
     TokAs,
-
+    TokPercent,
+    TokAmp,
+    TokPipe,
+    TokCaret,
+    TokTilde,
+    TokShl,
+    TokShr,
+    // Not part of the language: text holds what was found
+    TokUnknown,
 }
 
 type Token {
@@ -70,5 +78,6 @@ type Token {
     fval: f32,
     text: str,
     next_pos: i32,
-    line: i32
+    // Where the token starts in the source
+    pos: i32
 }

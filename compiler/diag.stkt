@@ -1,0 +1,61 @@
+// ==========================================
+// Stkt Self-Hosted Compiler: Error messages (diag.stkt)
+// ==========================================
+
+// Line number of a position, counted from 1
+export fn diag_line: i32(src: str, pos: i32) {
+    let line: i32 = 1
+    let i: i32 = 0
+    while i < pos {
+        if src[i] == '\n' {
+            line = line + 1
+        }
+        i = i + 1
+    }
+    return line
+}
+
+// One printed error: <path>:<line>:<column>: <label>: <message>, the source
+// line and a caret. Without a path it starts with "line <line>:<column>".
+export fn diag_format: str(path: str, src: str, pos: i32, label: str, msg: str) {
+    let n: i32 = len(src)
+    let at: i32 = pos
+    // An error at the end of the file points just after the last text
+    if at >= n {
+        at = n
+        while at > 0 && (src[at - 1] == '\n' || src[at - 1] == ' ' || src[at - 1] == '\t' || src[at - 1] == '\r') {
+            at = at - 1
+        }
+    }
+    let line: i32 = 1
+    let line_start: i32 = 0
+    let i: i32 = 0
+    while i < at {
+        if src[i] == '\n' {
+            line = line + 1
+            line_start = i + 1
+        }
+        i = i + 1
+    }
+    let line_end: i32 = at
+    while line_end < n && src[line_end] != '\n' && src[line_end] != '\r' {
+        line_end = line_end + 1
+    }
+    let pad: str = ""
+    let k: i32 = line_start
+    while k < at {
+        if src[k] == '\t' {
+            pad = pad + "\t"
+        } else {
+            pad = pad + " "
+        }
+        k = k + 1
+    }
+    let col: i32 = at - line_start + 1
+    let line_text: str = src[line_start..line_end]
+    let place: str = "{path}:{line}:{col}"
+    if len(path) == 0 {
+        place = "line {line}:{col}"
+    }
+    return "{place}: {label}: {msg}\n    {line_text}\n    {pad}^"
+}

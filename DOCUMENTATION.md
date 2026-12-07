@@ -64,9 +64,39 @@ stkt main.stkt
 # Build a standalone native executable
 stkt build main.stkt -o my_binary
 
+# Only look for mistakes (prints nothing if there are none)
+stkt check main.stkt
+
 # Display help and version
 stkt --help
 ```
+
+### Compile-Time Checks
+
+`run` and `build` check the whole program first, including the modules it includes. If there is a mistake, nothing is compiled and the exit code is 1:
+
+```
+main.stkt:4:14: type error: 'x' is i32 but this value is str
+    let x: i32 = "hello"
+                 ^
+1 error
+```
+
+Type errors are reported together, up to 20 at a time. A syntax error or a missing module is reported on its own.
+
+A function with a result type must return a value on every path. `if` with `else`, a `match` that covers every case, `while true` without `break`, and `stkt_exit(...)` count as an end.
+
+### Runtime Checks
+
+Some mistakes only show while the program runs. They stop it with exit code 1 and a message on standard error:
+
+```
+main.stkt:12: runtime error: index 10 is out of range, the size is 3
+```
+
+This covers an index outside a list or array, `pop` on an empty list, whole-number division by zero, and a negative array size. Two things are not covered: reading past the end of a `str` (compare with `len` first), and using an arena after `mem_destroy`.
+
+Variables declared without a value start at `0`, `false`, or empty.
 
 ---
 
@@ -102,6 +132,22 @@ const MAX_LIMIT: i32 = 1024
 const PI: f32 = 3.14159
 ```
 
+### Number Conversions
+
+A number as written fits every type it is in range for. Between variables, a value is only converted on its own if nothing can be lost. Everything else needs a cast:
+
+```stkt
+let small: i32 = 7
+let wide: i64 = small        // fine: every i32 fits in an i64
+let back: i32 = (i32)wide    // a cast, because an i64 may not fit
+let half: i32 = (i32)2.5     // 2
+let byte: u8 = 200           // 300 would be an error
+```
+
+### Scope
+
+A variable is visible from its declaration to the end of its block. Functions and lambdas cannot see variables or constants outside them, so pass those as parameters. Functions and types can be used before they are declared, except that a `type` used directly as a field must be defined above the type that contains it.
+
 ### Strings: Dynamic Heap vs Stack Allocation
 
 Stkt provides two string types depending on performance and allocation constraints:
@@ -121,7 +167,7 @@ onscreen "user={user} id={id}"
 
 ### Slices (`[T]`)
 
-Dynamic slices are growable lists backed by a dynamically resized heap buffer. Slices track `{ ptr, len, cap }` internally. Passing a slice to a function passes a reference to its header, allowing in-place modifications.
+Dynamic slices are growable lists backed by a dynamically resized heap buffer. Slices track `{ ptr, len, cap }` internally. Passing a slice to a function passes a reference to its header, allowing in-place modifications. The elements can have any primitive type, or be a `type` or `enum` of your own.
 
 ```stkt
 // Slice initialization
@@ -139,7 +185,7 @@ items[1] = 99
 
 ### Hash Maps (`hmap[K: V]`)
 
-Stkt features native hash maps with typed keys and values. The runtime implements open-chaining with 64 buckets and FNV-1a hashing.
+Stkt features native hash maps with typed keys and values. The supported types are `hmap[str: i32]` and `hmap[str: str]`. The runtime implements open-chaining with 64 buckets and FNV-1a hashing.
 
 ```stkt
 let config: hmap[str: i32] = {}
@@ -171,11 +217,34 @@ type Header {
 }
 
 let h: Header
-h.magic = 0x5354
+h.magic = 21332
 h.length = 128
 
 onscreen "magic={h.magic} len={h.length}"
 ```
+
+Lists of your own types work like any other list. Elements and their fields can be changed in place, and a type can contain a list of itself:
+
+```stkt
+type Task { title: str, hours: i32 }
+type Node { value: i32, children: [Node] }
+
+let tasks: [Task] = [Task("parser", 5)]
+append(tasks, Task("lexer", 2))
+tasks[0].hours = 6
+tasks[1] = Task("tests", 1)
+
+for t in tasks {
+    onscreen "{t.title}: {t.hours}"
+}
+
+let root: Node               // starts with value 0 and no children
+let child: Node
+child.value = 1
+append(root.children, child)
+```
+
+The variable of a `for` loop is a copy: use `tasks[i].hours = 6` to change the list. A struct is copied when it is assigned or passed to a function, but the lists inside it are shared.
 
 ---
 
@@ -285,7 +354,7 @@ let uid: i32 = s.parse_int(id_str).isok?("Invalid numeric user ID")
 
 ## 7. Modules & Namespaces
 
-Modules are organized in individual `.stkt` files. Only functions marked with `export` are accessible externally.
+Modules are organized in individual `.stkt` files. Only functions marked with `export` are accessible externally; calling another one is an error.
 
 ```stkt
 // In math/calc.stkt
@@ -348,7 +417,8 @@ incl "os" as os
 
 let args = os.get_args()
 if os.arg_count() > 1 {
-    onscreen "arg1={args[1]}"
+    let first: str = args[1]
+    onscreen "arg1={first}"
 }
 ```
 

@@ -1,23 +1,47 @@
 incl "compiler/token.stkt"
 incl "compiler/ast.stkt"
 incl "compiler/runtime.stkt"
+incl "compiler/diag.stkt"
 incl "compiler/lexer.stkt"
 incl "compiler/codegen.stkt"
 incl "io"
 incl "os"
 incl "compiler/parse.stkt"
+incl "compiler/tree.stkt"
+incl "compiler/build_tree.stkt"
+incl "compiler/check.stkt"
+
+let args: [str] = get_args()
+let count: i32 = arg_count()
+
+// What the checker finds out for the code generator
+let files: [str] = []
+let starts: [i32] = []
+let marks: [i32] = []
+
+// stkt check <file>: reports mistakes, prints nothing if there are none
+if count == 3 && args[1] == "check" {
+    let checked_file: str = args[2]
+    if !file_exists(checked_file) {
+        onscreen "Stkt error: {checked_file} not found"
+        stkt_exit(1)
+    }
+    if check_program(args[2], files, starts, marks) > 0 {
+        stkt_exit(1)
+    }
+    stkt_exit(0)
+}
 
 onscreen "========================================"
 onscreen "=== Stkt Self-Hosted Compiler (v1.1) ==="
 onscreen "========================================"
 
-let args: [str] = get_args()
-let count: i32 = arg_count()
-
-if count <= 1 || args[1] == "-h" || args[1] == "--help" {
+let needs_file: bool = count == 2 && (args[1] == "run" || args[1] == "build" || args[1] == "check")
+if count <= 1 || needs_file || args[1] == "-h" || args[1] == "--help" {
     onscreen "Usage: stkt <command> [options]"
     onscreen "  stkt run <file.stkt>            compile and run immediately"
     onscreen "  stkt build <file.stkt> -o <bin> compile to standalone binary"
+    onscreen "  stkt check <file.stkt>          only look for mistakes"
     stkt_exit(0)
 }
 let mode: str = "run"
@@ -42,8 +66,11 @@ if !file_exists(source_file) {
     onscreen "Stkt error: {source_file} not found"
     stkt_exit(1)
 }
+if check_program(source_file, files, starts, marks) > 0 {
+    stkt_exit(1)
+}
 let program_source: str = read_text(source_file)
-let full_c: str = parse_program(program_source)
+let full_c: str = parse_program(program_source, source_file, files, starts, marks)
 
 // Inside the repo the generated C is kept for inspection and bootstrapping
 let in_repo: bool = file_exists("compiler/main.stkt")

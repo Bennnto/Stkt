@@ -6,6 +6,7 @@ incl "compiler/token.stkt"
 incl "compiler/ast.stkt"
 incl "compiler/lexer.stkt"
 incl "compiler/codegen.stkt"
+incl "compiler/diag.stkt"
 
 type ParseResult {
     text: str,
@@ -62,112 +63,30 @@ export fn clean_module_path : str(raw: str) {
      return s
 }
 
-// Scans src for "let <name>: <type>" or "const <name>: <type>" and returns the type.
-export fn find_var_type: str(src: str, name: str) {
-    if len(name) == 0 {
-        return ""
-    }
-    let n: i32 = len(src)
-    let vn: i32 = len(name)
+// What the checker found out about the position, see the mark_ functions
+export fn gen_mark: i32(g: GenCtx, pos: i32) {
+    return mark_at(g.marks, g.start + pos)
+}
 
-    if name.contains("__stkt_map_get_str_i32") {
-        return "i32"
-    }
-    if name.contains("__stkt_map_get_str_str") {
-        return "str"
-    }
-    if name.contains("__stkt_map_has") {
-        return "bool"
-    }
-    if len(name) >= 4 && name[0..4] == "len(" {
-        return "i32"
-    }
-    if len(name) >= 14 && name[0..14] == "STKT_SLICE_LEN" {
-        return "i32"
-    }
-    if len(name) >= 14 && name[0..14] == "STKT_SLICE_POP" {
-        return "i32"
-    }
-    if name.contains(".buf->data") {
-        return "i32"
-    }
+export fn mark_at: i32(marks: [i32], i: i32) {
+    return marks[i]
+}
 
-    // Check for dot access: e.g. t1.progress, t1.tag, v.x
-    let dot_pos: i32 = -1
-    let k: i32 = 0
-    while k < vn {
-        if name[k] == '.' {
-            dot_pos = k
-        }
-        k = k + 1
-    }
-    if dot_pos >= 0 && dot_pos + 1 < vn {
-        let field_name: str = name[dot_pos + 1..vn]
-        let f_query: str = "{field_name}:"
-        let f_qlen: i32 = len(f_query)
-        let fi: i32 = 0
-        while fi <= n - f_qlen {
-            // Compare the first char before slicing: slicing copies and is O(len(src))
-            if src[fi] == f_query[0] && src[fi..fi + f_qlen] == f_query {
-                let f_start: i32 = fi + f_qlen
-                while f_start < n && (src[f_start] == ' ' || src[f_start] == '\t') {
-                    f_start = f_start + 1
-                }
-                let f_end: i32 = f_start
-                while f_end < n && src[f_end] != ' ' && src[f_end] != '\n' && src[f_end] != ',' && src[f_end] != '}' {
-                    f_end = f_end + 1
-                }
-                return src[f_start..f_end]
-            }
-            fi = fi + 1
-        }
-    }
+// Reports a mistake in src and stops the compiler.
+export fn stop_at: void(src: str, pos: i32, msg: str) {
+    let shown: str = diag_format("", src, pos, "error", msg)
+    onscreen shown
+    stkt_exit(1)
+}
 
-    let i: i32 = 0
-    while i < n {
-        let is_let: bool = false
-        let is_const: bool = false
-        let is_param: bool = false
-        let kw_end: i32 = 0
-        if src[i] == 'l' && i + 4 <= n && src[i..i+4] == "let " {
-            is_let = true
-            kw_end = i + 4
-        }
-        if src[i] == 'c' && i + 6 <= n && src[i..i+6] == "const " {
-            is_const = true
-            kw_end = i + 6
-        }
-        if src[i] == '(' || src[i] == ',' {
-            let p_start: i32 = i + 1
-            while p_start < n && (src[p_start] == ' ' || src[p_start] == '\t') {
-                p_start = p_start + 1
-            }
-            kw_end = p_start
-            is_param = true
-        }
-        if is_let || is_const || is_param {
-            let name_start: i32 = kw_end
-            if name_start + vn <= n && src[name_start] == name[0] {
-                let candidate: str = src[name_start..name_start + vn]
-                if candidate == name {
-                    let after_name: i32 = name_start + vn
-                    if after_name < n && src[after_name..after_name + 1] == ":" {
-                        let type_start: i32 = after_name + 1
-                        while type_start < n && src[type_start] == ' ' {
-                            type_start = type_start + 1
-                        }
-                        let type_end: i32 = type_start
-                        while type_end < n && src[type_end] != ' ' && src[type_end] != '\n' && src[type_end] != '=' && src[type_end] != '[' && src[type_end] != ')' && src[type_end] != ',' {
-                            type_end = type_end + 1
-                        }
-                        return src[type_start..type_end]
-                    }
-                }
-            }
-        }
-        i = i + 1
+// Position after the next token, which has to be of the given kind.
+export fn expect_tok: i32(src: str, start: i32, kind: TokenKind, what: str) {
+    let tok: Token = next_token(src, start)
+    if tok.kind != kind {
+        let found: str = token_name(tok)
+        stop_at(src, tok.pos, "expected {what}, found {found}")
     }
-    return ""
+    return tok.next_pos
 }
 
 // Sync Expression :
@@ -177,6 +96,9 @@ export fn parse_sync: SyncNode(src: str, start: i32) {
     p = tok_sync.next_pos
 
     let tok_path: Token = next_token(src, p)
+    if tok_path.kind != TokenKind.TokStr {
+        stop_at(src, tok_path.pos, "expected a module name in quotes")
+    }
     p = tok_path.next_pos
 
     let clean_path: str = clean_module_path(tok_path.text)
@@ -198,98 +120,107 @@ export fn parse_sync: SyncNode(src: str, start: i32) {
     return SyncNode(clean_path, alias, p)
 }
 
-// Grouped Expression: (expr)
-export fn parse_grouped_expr: ParseResult(src: str, start: i32) {
-    let p: i32 = start
-    let depth: i32 = 1
-    let expr_str: str = ""
-    let has_expr: bool = false
+// Type: i32, Name, str[N], [T] or hmap[K: V]. The text is the C type.
+export fn parse_type: ParseResult(src: str, start: i32) {
+    let tok: Token = next_token(src, start)
+    let p: i32 = tok.next_pos
+    if tok.kind == TokenKind.TokLBracket {
+        let tok_elem: Token = next_token(src, p)
+        if tok_elem.kind != TokenKind.TokIdent {
+            stop_at(src, tok_elem.pos, "lists of this type are not supported yet")
+        }
+        p = expect_tok(src, tok_elem.next_pos, TokenKind.TokRBracket, "']'")
+        return ParseResult(to_slice_c_type(tok_elem.text), p)
+    }
+    if tok.kind == TokenKind.TokHMap {
+        p = expect_tok(src, p, TokenKind.TokLBracket, "'['")
+        let tok_key: Token = next_token(src, p)
+        let tok_sep: Token = next_token(src, tok_key.next_pos)
+        if tok_sep.kind != TokenKind.TokColon && tok_sep.kind != TokenKind.TokComma {
+            let sep_found: str = token_name(tok_sep)
+            stop_at(src, tok_sep.pos, "expected ':', found {sep_found}")
+        }
+        let tok_val: Token = next_token(src, tok_sep.next_pos)
+        p = expect_tok(src, tok_val.next_pos, TokenKind.TokRBracket, "']'")
+        if tok_key.text != "str" || (tok_val.text != "i32" && tok_val.text != "int" && tok_val.text != "str") {
+            stop_at(src, tok.pos, "only hmap[str: i32] and hmap[str: str] are supported yet")
+        }
+        if tok_val.text == "str" {
+            return ParseResult("__stkt_map_str_str*", p)
+        }
+        return ParseResult("__stkt_map_str_i32*", p)
+    }
+    if tok.kind != TokenKind.TokIdent {
+        let found: str = token_name(tok)
+        stop_at(src, tok.pos, "expected a type, found {found}")
+    }
+    if tok.text == "str" {
+        let tok_cap: Token = next_token(src, p)
+        if tok_cap.kind == TokenKind.TokLBracket {
+            p = expect_tok(src, tok_cap.next_pos, TokenKind.TokInt, "a length")
+            p = expect_tok(src, p, TokenKind.TokRBracket, "']'")
+        }
+    }
+    return ParseResult(to_c_type(tok.text), p)
+}
+
+// Parameters: (a: i32, b: str). The text is the C parameter list.
+export fn parse_params: ParseResult(src: str, start: i32) {
+    let p: i32 = expect_tok(src, start, TokenKind.TokLParen, "'('")
+    let params: str = ""
+    let tok_first: Token = next_token(src, p)
+    if tok_first.kind == TokenKind.TokRParen {
+        return ParseResult("", tok_first.next_pos)
+    }
     while true {
-        let tok: Token = next_token(src, p)
-        if tok.kind == TokenKind.TokEof {
+        let tok_name: Token = next_token(src, p)
+        p = expect_tok(src, p, TokenKind.TokIdent, "a parameter name")
+        p = expect_tok(src, p, TokenKind.TokColon, "':'")
+        let param_type: ParseResult = parse_type(src, p)
+        p = param_type.next_pos
+        if len(params) > 0 {
+            params = params + ", "
+        }
+        params = "{params}{param_type.text} {tok_name.text}"
+        let tok_sep: Token = next_token(src, p)
+        if tok_sep.kind != TokenKind.TokComma {
             break
         }
-        if tok.kind == TokenKind.TokLParen {
-            depth = depth + 1
-            if has_expr {
-                expr_str = "{expr_str} ("
-            }
-            if !has_expr {
-                expr_str = "("
-                has_expr = true
-            }
-            p = tok.next_pos
-        }
-        if tok.kind == TokenKind.TokRParen {
-            depth = depth - 1
-            if depth == 0 {
-                p = tok.next_pos
-                break
-            }
-            if has_expr {
-                expr_str = "{expr_str} )"
-            }
-            if !has_expr {
-                expr_str = ")"
-                has_expr = true
-            }
-            p = tok.next_pos
-        }
-        if tok.kind != TokenKind.TokLParen && tok.kind != TokenKind.TokRParen {
-            p = tok.next_pos
-            let t_text: str = tok.text
-
-            if tok.kind == TokenKind.TokIdent {
-                let peek_dot: Token = next_token(src, p)
-                if peek_dot.kind == TokenKind.TokDot {
-                    p = peek_dot.next_pos
-                    let m_tok: Token = next_token(src, p)
-                    p = m_tok.next_pos
-                    if is_enum_name(src, t_text) {
-                        t_text = "{t_text}_{m_tok.text}"
-                    }
-                    if is_module_name(src, t_text) {
-                        t_text = "{t_text}_{m_tok.text}"
-                    }
-                    if !is_enum_name(src, t_text) && !is_module_name(src, t_text) {
-                        t_text = "{t_text}.{m_tok.text}"
-                    }
-                }
-            }
-
-            if has_expr {
-                expr_str = "{expr_str} {t_text}"
-            }
-            if !has_expr {
-                expr_str = t_text
-                has_expr = true
-            }
-        }
+        p = tok_sep.next_pos
     }
-    return ParseResult("({expr_str})", p)
+    p = expect_tok(src, p, TokenKind.TokRParen, "',' or ')'")
+    return ParseResult(params, p)
 }
 
-export fn is_valid_interp_var: bool(var_expr: str) {
-    let vn: i32 = len(var_expr)
-    if vn == 0 {
-        return false
+// Call arguments after the '('. The text is the C argument list.
+export fn parse_args: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let p: i32 = start
+    let args: str = ""
+    let tok_first: Token = next_token(src, p)
+    if tok_first.kind == TokenKind.TokRParen {
+        return ParseResult("", tok_first.next_pos)
     }
-    let has_operand: bool = false
-    let k: i32 = 0
-    while k < vn {
-        let ch: char = var_expr[k]
-        if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == ' ' || ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '(' || ch == ')') {
-            return false
+    while true {
+        let arg: ParseResult = parse_ternary(g, p)
+        p = arg.next_pos
+        if len(args) > 0 {
+            args = args + ", "
         }
-        if is_alpha(ch) || is_digit(ch) {
-            has_operand = true
+        args = args + arg.text
+        let tok_sep: Token = next_token(src, p)
+        if tok_sep.kind != TokenKind.TokComma {
+            break
         }
-        k = k + 1
+        p = tok_sep.next_pos
     }
-    return has_operand
+    p = expect_tok(src, p, TokenKind.TokRParen, "',' or ')'")
+    return ParseResult(args, p)
 }
 
-export fn parse_interpolated_str: ParseResult(s_val: str, next_p: i32) {
+// start is the position of the string in src: the parts in braces are parsed there.
+export fn parse_interpolated_str: ParseResult(g: GenCtx, start: i32, s_val: str, next_p: i32) {
+    let src: str = g.src
     if !s_val.contains("{") {
         return ParseResult(s_val, next_p)
     }
@@ -299,49 +230,35 @@ export fn parse_interpolated_str: ParseResult(s_val: str, next_p: i32) {
     let has_arg: bool = false
     let i: i32 = 0
     while i < n {
+        let is_var: bool = false
         if s_val[i] == '{' {
             let j: i32 = i + 1
             while j < n && s_val[j] != '}' {
                 j = j + 1
             }
-            if j < n && s_val[j] == '}' {
-                let var_expr: str = s_val[(i + 1)..j]
-                if is_valid_interp_var(var_expr) {
-                    let c_arg: str = "STKT_STR({var_expr})"
-                    if var_expr == "true" || var_expr == "false" {
-                        // In C these are plain ints
-                        c_arg = "\"" + var_expr + "\""
-                    }
-                    fmt_str = "{fmt_str}%s"
-                    if has_arg {
-                        arg_str = "{arg_str}, {c_arg}"
-                    }
-                    if !has_arg {
-                        arg_str = c_arg
-                        has_arg = true
-                    }
-                    i = j + 1
+            if j < n && is_valid_interp_var(s_val[(i + 1)..j]) {
+                is_var = true
+                let part: ParseResult = parse_ternary(g, start + i + 1)
+                let part_end: i32 = skip_whitespace(src, part.next_pos)
+                if part_end != start + j {
+                    stop_at(src, part_end, "expected one expression between the braces")
                 }
-                if !is_valid_interp_var(var_expr) {
-                    fmt_str = "{fmt_str}{"
-                    i = i + 1
+                fmt_str = fmt_str + "%s"
+                if has_arg {
+                    arg_str = arg_str + ", "
                 }
-            }
-            if j >= n || s_val[j] != '}' {
-                fmt_str = "{fmt_str}{"
-                i = i + 1
+                arg_str = "{arg_str}STKT_STR({part.text})"
+                has_arg = true
+                i = j + 1
             }
         }
-        if i < n && s_val[i] != '{' {
+        if !is_var {
             if s_val[i] == '%' {
-                fmt_str = "{fmt_str}%%"
-                i = i + 1
+                fmt_str = fmt_str + "%"
             }
-            if i < n && s_val[i] != '{' && s_val[i] != '%' {
-                let ch_str: str = s_val[i..(i + 1)]
-                fmt_str = "{fmt_str}{ch_str}"
-                i = i + 1
-            }
+            let ch_str: str = s_val[i..(i + 1)]
+            fmt_str = fmt_str + ch_str
+            i = i + 1
         }
     }
     if !has_arg {
@@ -351,1630 +268,976 @@ export fn parse_interpolated_str: ParseResult(s_val: str, next_p: i32) {
     return ParseResult(gen_interpolate(node), next_p)
 }
 
-export fn parse_idx_atom: ParseResult(src: str, start: i32) {
-    let tok: Token = next_token(src, start)
-    if tok.kind == TokenKind.TokLParen {
-        let inside: ParseResult = parse_ternary(src, tok.next_pos)
-        let close_lp: Token = next_token(src, inside.next_pos)
-        return ParseResult("({inside.text})", close_lp.next_pos)
-    }
-    if tok.kind == TokenKind.TokLen || (tok.kind == TokenKind.TokIdent && tok.text == "len") {
-        let p_len: i32 = tok.next_pos
-        let tok_lp: Token = next_token(src, p_len)
-        let arg_tok: Token = next_token(src, tok_lp.next_pos)
-        let rp_tok: Token = next_token(src, arg_tok.next_pos)
-        if is_slice_var(src, arg_tok.text) {
-            return ParseResult("STKT_SLICE_LEN({arg_tok.text})", rp_tok.next_pos)
+// Lambda: L :ret_type(params) { body }. extract_lambdas emits the definition;
+// both name it after the position just past the L.
+export fn parse_lambda: ParseResult(src: str, start: i32) {
+    let tok_l: Token = next_token(src, start)
+    let p: i32 = expect_tok(src, tok_l.next_pos, TokenKind.TokColon, "':'")
+    let ret_type: ParseResult = parse_type(src, p)
+    let params: ParseResult = parse_params(src, ret_type.next_pos)
+    p = expect_tok(src, params.next_pos, TokenKind.TokLBrace, "'{'")
+    let depth: i32 = 1
+    while depth > 0 {
+        let tok: Token = next_token(src, p)
+        if tok.kind == TokenKind.TokEof || tok.kind == TokenKind.TokUnknown {
+            let found: str = token_name(tok)
+            stop_at(src, tok.pos, "expected '}', found {found}")
         }
-        return ParseResult("((int32_t)strlen({arg_tok.text}))", rp_tok.next_pos)
-    }
-    if tok.kind == TokenKind.TokInt {
-        return ParseResult(tok.text, tok.next_pos)
-    }
-    if tok.kind == TokenKind.TokIdent {
-        let p_id: i32 = tok.next_pos
-        let tok_next: Token = next_token(src, p_id)
-        let id_text: str = tok.text
-        let is_range_dot: bool = false
-        if tok_next.kind == TokenKind.TokDot {
-            let peek_dot2: Token = next_token(src, tok_next.next_pos)
-            if peek_dot2.kind == TokenKind.TokDot {
-                is_range_dot = true
-            }
+        if tok.kind == TokenKind.TokLBrace {
+            depth = depth + 1
         }
-        while tok_next.kind == TokenKind.TokDot && !is_range_dot {
-            let field_tok: Token = next_token(src, tok_next.next_pos)
-            id_text = "{id_text}.{field_tok.text}"
-            p_id = field_tok.next_pos
-            tok_next = next_token(src, p_id)
-            if tok_next.kind == TokenKind.TokDot {
-                let peek_dot3: Token = next_token(src, tok_next.next_pos)
-                if peek_dot3.kind == TokenKind.TokDot {
-                    is_range_dot = true
-                }
-            }
+        if tok.kind == TokenKind.TokRBrace {
+            depth = depth - 1
         }
-        return ParseResult(id_text, p_id)
+        p = tok.next_pos
     }
-    return ParseResult(tok.text, tok.next_pos)
+    let lam_pos: i32 = tok_l.next_pos
+    return ParseResult("__lambda_{lam_pos}", p)
 }
 
-export fn parse_idx_expr: ParseResult(src: str, start: i32) {
-    let res: ParseResult = parse_idx_atom(src, start)
-    while true {
-        let op_tok: Token = next_token(src, res.next_pos)
-        if op_tok.kind != TokenKind.TokPlus && op_tok.kind != TokenKind.TokMinus {
-            return res
-        }
-        let rhs: ParseResult = parse_idx_atom(src, op_tok.next_pos)
-        let combined: str = "{res.text} {op_tok.text} {rhs.text}"
-        res = ParseResult(combined, rhs.next_pos)
+// Method of a value: built-in map and string methods, or p.move(10) -> move(p, 10)
+export fn gen_method: str(mark: i32, target: str, member: str, args: str) {
+    let all_args: str = target
+    if len(args) > 0 {
+        all_args = "{target}, {args}"
     }
-    return res
+    if mark == mark_map_i32() {
+        return "__stkt_map_{member}_str_i32({all_args})"
+    }
+    if mark == mark_map_str() {
+        return "__stkt_map_{member}_str_str({all_args})"
+    }
+    if mark == mark_text() {
+        return "stkt_str_{member}({all_args})"
+    }
+    return "{member}({all_args})"
 }
 
-// Primary Expressions (atoms, identifiers, array literals, casts, and function calls)
-export fn parse_primary: ParseResult(src: str, start: i32) {
+// What can follow a value: [i], [a..b], .field, .method(...), .isok?(...), .or(...)
+export fn parse_postfix: ParseResult(g: GenCtx, start: i32, value: str) {
+    let src: str = g.src
     let p: i32 = start
-    let tok_primary: Token = next_token(src, p)
-
-    if tok_primary.kind == TokenKind.TokPop || (tok_primary.kind == TokenKind.TokIdent && tok_primary.text == "pop") {
-        p = tok_primary.next_pos
-        let tok_lp_pop: Token = next_token(src, p)
-        p = tok_lp_pop.next_pos
-
-        let tok_arr_pop: Token = next_token(src, p)
-        p = tok_arr_pop.next_pos
-
-        let tok_rp_pop: Token = next_token(src, p)
-        p = tok_rp_pop.next_pos
-
-        return ParseResult("STKT_SLICE_POP({tok_arr_pop.text})", p)
-    }
-
-    if tok_primary.kind == TokenKind.TokLen || (tok_primary.kind == TokenKind.TokIdent && tok_primary.text == "len") {
-        p = tok_primary.next_pos
-        let tok_lp_len: Token = next_token(src, p)
-        p = tok_lp_len.next_pos
-
-        let len_arg_res: ParseResult = parse_primary(src, p)
-        p = len_arg_res.next_pos
-
-        let tok_rp_len: Token = next_token(src, p)
-        p = tok_rp_len.next_pos
-
-        if is_slice_var(src, len_arg_res.text) {
-            return ParseResult("STKT_SLICE_LEN({len_arg_res.text})", p)
-        }
-        return ParseResult("((int32_t)strlen({len_arg_res.text}))", p)
-    }
-
-    if tok_primary.kind == TokenKind.TokStr {
-        return parse_interpolated_str(tok_primary.text, tok_primary.next_pos)
-    }
-
-    if tok_primary.kind == TokenKind.TokInt
-        || tok_primary.kind == TokenKind.TokFloat
-        || tok_primary.kind == TokenKind.TokChar
-        || tok_primary.kind == TokenKind.TokTrue
-        || tok_primary.kind == TokenKind.TokFalse {
-        return ParseResult(tok_primary.text, tok_primary.next_pos)
-    }
-
-    // Unary Expression: !x, -x
-    if tok_primary.kind == TokenKind.TokNot || tok_primary.kind == TokenKind.TokMinus {
-        let u_ops_str: str = tok_primary.text
-        p = tok_primary.next_pos
-        let u_operand: ParseResult = parse_primary(src, p)
-        p = u_operand.next_pos
-        let node_unary: UnaryNode = UnaryNode(u_operand.text, u_ops_str, p)
-        return ParseResult(gen_unary(node_unary), p)
-    }
-
-
-    // Lambda Expression: L :ret_type(params) { body }
-    if tok_primary.kind == TokenKind.TokLambda {
-        p = tok_primary.next_pos
-        let tok_colon1: Token = next_token(src, p)
-        p = tok_colon1.next_pos
-
-        let ret_type: Token = next_token(src, p)
-        p = ret_type.next_pos
-
-        let tok_lp: Token = next_token(src, p)
-        p = tok_lp.next_pos
-
-        while true {
-            let tok_peek_lp: Token = next_token(src, p)
-            if tok_peek_lp.kind == TokenKind.TokRParen || tok_peek_lp.kind == TokenKind.TokEof {
-                p = tok_peek_lp.next_pos
-                break
+    let text: str = value
+    while true {
+        let tok: Token = next_token(src, p)
+        if tok.kind == TokenKind.TokLBracket {
+            let idx: ParseResult = parse_ternary(g, tok.next_pos)
+            let tok_dot1: Token = next_token(src, idx.next_pos)
+            if tok_dot1.kind == TokenKind.TokDot {
+                p = expect_tok(src, tok_dot1.next_pos, TokenKind.TokDot, "'..'")
+                let range_end: ParseResult = parse_ternary(g, p)
+                p = expect_tok(src, range_end.next_pos, TokenKind.TokRBracket, "']'")
+                text = "stkt_str_slice({text}, {idx.text}, {range_end.text})"
+                continue
             }
-            p = tok_peek_lp.next_pos
-        }
-
-        let tok_lbrace_lambda: Token = next_token(src, p)
-        p = tok_lbrace_lambda.next_pos
-
-        while true {
-            let lambda_peek: Token = next_token(src, p)
-            if lambda_peek.kind == TokenKind.TokRBrace || lambda_peek.kind == TokenKind.TokEof {
-                p = lambda_peek.next_pos
-                break
+            p = expect_tok(src, idx.next_pos, TokenKind.TokRBracket, "']'")
+            let idx_line: i32 = diag_line(src, tok.pos)
+            if gen_mark(g, tok.pos) == mark_list() {
+                text = "STKT_ITEM({text}, {idx.text}, {idx_line})"
+            } else {
+                text = "{text}[__stkt_at({idx.text}, STKT_COUNT({text}), STKT_FILE, {idx_line})]"
             }
-            p = lambda_peek.next_pos
+            continue
         }
-        // The position just after `L` identifies the lambda; extract_lambdas
-        // names the definition the same way.
-        let lam_pos: i32 = tok_primary.next_pos
-        return ParseResult("__lambda_{lam_pos}", p)
+        if tok.kind != TokenKind.TokDot {
+            break
+        }
+        let member: Token = next_token(src, tok.next_pos)
+        if member.kind == TokenKind.TokDot {
+            // The '..' of a range
+            break
+        }
+        let after: Token = next_token(src, member.next_pos)
+        if member.kind == TokenKind.TokIsok || member.text == "or" {
+            p = expect_tok(src, member.next_pos, TokenKind.TokLParen, "'('")
+            let handler: ParseResult = parse_ternary(g, p)
+            p = expect_tok(src, handler.next_pos, TokenKind.TokRParen, "')'")
+            if member.kind == TokenKind.TokIsok {
+                let isok_node: IsOkNode = IsOkNode(text, handler.text, "", 0)
+                text = gen_isok(isok_node)
+            } else {
+                let or_node: OrNode = OrNode(text, handler.text, "", 0)
+                text = gen_or(or_node)
+            }
+            continue
+        }
+        if !is_word(member.text) {
+            let found: str = token_name(member)
+            stop_at(src, member.pos, "expected a name after '.', found {found}")
+        }
+        if after.kind == TokenKind.TokLParen {
+            let args: ParseResult = parse_args(g, after.next_pos)
+            text = gen_method(gen_mark(g, member.pos), text, member.text, args.text)
+            p = args.next_pos
+        } else {
+            text = text + "." + member.text
+            p = member.next_pos
+        }
     }
+    return ParseResult(text, p)
+}
+
+// Keyboard input: onkey: <type>, onkey(<type>) or onkey(<prompt>, <type>).
+// scan is another spelling of onkey.
+export fn parse_scan: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let tok_scan: Token = next_token(src, start)
+    let tok_open: Token = next_token(src, tok_scan.next_pos)
+    let p: i32 = tok_open.next_pos
+    if tok_open.kind == TokenKind.TokColon {
+        let tok_plain: Token = next_token(src, p)
+        let plain_node: ScanNode = ScanNode(tok_plain.text, tok_plain.next_pos)
+        return ParseResult(gen_scan(plain_node), tok_plain.next_pos)
+    }
+    p = expect_tok(src, tok_scan.next_pos, TokenKind.TokLParen, "':' or '('")
+    let prompt: str = ""
+    let tok_type: Token = next_token(src, p)
+    if !is_primitive_type(tok_type.text) {
+        let prompt_res: ParseResult = parse_ternary(g, p)
+        prompt = prompt_res.text
+        p = expect_tok(src, prompt_res.next_pos, TokenKind.TokComma, "','")
+        tok_type = next_token(src, p)
+    }
+    p = expect_tok(src, tok_type.next_pos, TokenKind.TokRParen, "')'")
+    let node_scan: ScanNode = ScanNode(tok_type.text, p)
+    let scan_code: str = gen_scan(node_scan)
+    if len(prompt) > 0 {
+        scan_code = "(printf(\"%s\", {prompt}), fflush(stdout), {scan_code})"
+    }
+    return ParseResult(scan_code, p)
+}
+
+export fn parse_primary: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let tok: Token = next_token(src, start)
+    let p: i32 = tok.next_pos
+
+    if tok.kind == TokenKind.TokPop {
+        p = expect_tok(src, p, TokenKind.TokLParen, "'('")
+        let popped: ParseResult = parse_ternary(g, p)
+        p = expect_tok(src, popped.next_pos, TokenKind.TokRParen, "')'")
+        let pop_line: i32 = diag_line(src, tok.pos)
+        return parse_postfix(g, p, "STKT_SLICE_POP({popped.text}, {pop_line})")
+    }
+
+    if tok.kind == TokenKind.TokLen {
+        p = expect_tok(src, p, TokenKind.TokLParen, "'('")
+        let measured: ParseResult = parse_ternary(g, p)
+        p = expect_tok(src, measured.next_pos, TokenKind.TokRParen, "')'")
+        return parse_postfix(g, p, "STKT_LEN({measured.text})")
+    }
+
+    if tok.kind == TokenKind.TokStr {
+        let str_res: ParseResult = parse_interpolated_str(g, tok.pos, tok.text, p)
+        return parse_postfix(g, str_res.next_pos, str_res.text)
+    }
+
+    if tok.kind == TokenKind.TokInt || tok.kind == TokenKind.TokFloat || tok.kind == TokenKind.TokChar {
+        return ParseResult(tok.text, p)
+    }
+
+    // In C these would be plain ints
+    if tok.kind == TokenKind.TokTrue {
+        return ParseResult("((bool)1)", p)
+    }
+    if tok.kind == TokenKind.TokFalse {
+        return ParseResult("((bool)0)", p)
+    }
+
+    // Unary Expression: !x, -x, ~x
+    if tok.kind == TokenKind.TokNot || tok.kind == TokenKind.TokMinus || tok.kind == TokenKind.TokTilde {
+        let u_operand: ParseResult = parse_primary(g, p)
+        let node_unary: UnaryNode = UnaryNode(u_operand.text, tok.text, u_operand.next_pos)
+        return ParseResult(gen_unary(node_unary), u_operand.next_pos)
+    }
+
+    if tok.kind == TokenKind.TokLambda {
+        return parse_lambda(src, start)
+    }
+
     // Array literal: [1, 2, 3] -> {1, 2, 3}
-    if tok_primary.kind == TokenKind.TokLBracket {
-        p = tok_primary.next_pos
-        let elems_str: str = ""
-        let has_elem: bool = false
+    if tok.kind == TokenKind.TokLBracket {
+        let elems: str = ""
         let tok_first_elem: Token = next_token(src, p)
-        if tok_first_elem.kind != TokenKind.TokRBracket {
-            while true {
-                let elem_res: ParseResult = parse_primary(src, p)
-                p = elem_res.next_pos
-
-                if has_elem {
-                    elems_str = "{elems_str}, {elem_res.text}"
-                }
-                if !has_elem {
-                    elems_str = elem_res.text
-                    has_elem = true
-                }
-
-                let sep_elem: Token = next_token(src, p)
-                p = sep_elem.next_pos
-                if sep_elem.kind == TokenKind.TokRBracket {
-                    break
-                }
-            }
-        }
         if tok_first_elem.kind == TokenKind.TokRBracket {
-            p = tok_first_elem.next_pos
+            return ParseResult("{" + "}", tok_first_elem.next_pos)
         }
-        let lit_str: str = "{{elems_str}}"
-        return ParseResult(lit_str, p)
+        while true {
+            let elem: ParseResult = parse_ternary(g, p)
+            p = elem.next_pos
+            if len(elems) > 0 {
+                elems = elems + ", "
+            }
+            elems = elems + elem.text
+            let tok_elem_sep: Token = next_token(src, p)
+            if tok_elem_sep.kind != TokenKind.TokComma {
+                break
+            }
+            p = tok_elem_sep.next_pos
+        }
+        p = expect_tok(src, p, TokenKind.TokRBracket, "',' or ']'")
+        return ParseResult("{" + elems + "}", p)
     }
 
     // Type Cast: (i32)x or Grouped expression: (expr)
-    if tok_primary.kind == TokenKind.TokLParen {
-        p = tok_primary.next_pos
+    if tok.kind == TokenKind.TokLParen {
         let tok_inside: Token = next_token(src, p)
         let tok_after: Token = next_token(src, tok_inside.next_pos)
-
         if is_primitive_type(tok_inside.text) && tok_after.kind == TokenKind.TokRParen {
-            p = tok_after.next_pos
-            let cast_val: ParseResult = parse_primary(src, p)
+            let cast_val: ParseResult = parse_primary(g, tok_after.next_pos)
             let node_cast: CastNode = CastNode(tok_inside.text, cast_val.text, cast_val.next_pos)
             return ParseResult(gen_cast(node_cast), cast_val.next_pos)
         }
-
-        let grp_res: ParseResult = parse_ternary(src, p)
-        let grp_text: str = "({grp_res.text})"
-        let tok_close_grp: Token = next_token(src, grp_res.next_pos)
-        let grp_p: i32 = tok_close_grp.next_pos
-        while true {
-            let peek_grp_err: Token = next_token(src, grp_p)
-            if peek_grp_err.kind == TokenKind.TokDot {
-                let tok_grp_mem: Token = next_token(src, peek_grp_err.next_pos)
-                if tok_grp_mem.kind == TokenKind.TokIsok || tok_grp_mem.text == "isok?" {
-                    let tok_grp_isok_lp: Token = next_token(src, tok_grp_mem.next_pos)
-                    let msg_grp_res: ParseResult = parse_primary(src, tok_grp_isok_lp.next_pos)
-                    let tok_grp_isok_rp: Token = next_token(src, msg_grp_res.next_pos)
-                    let isok_grp_node: IsOkNode = IsOkNode(grp_text, msg_grp_res.text, "", 0)
-                    grp_text = gen_isok(isok_grp_node)
-                    grp_p = tok_grp_isok_rp.next_pos
-                    continue
-                }
-                if tok_grp_mem.text == "or" {
-                    let tok_grp_or_lp: Token = next_token(src, tok_grp_mem.next_pos)
-                    let fb_grp_res: ParseResult = parse_primary(src, tok_grp_or_lp.next_pos)
-                    let tok_grp_or_rp: Token = next_token(src, fb_grp_res.next_pos)
-                    let or_grp_node: OrNode = OrNode(grp_text, fb_grp_res.text, "", 0)
-                    grp_text = gen_or(or_grp_node)
-                    grp_p = tok_grp_or_rp.next_pos
-                    continue
-                }
-            }
-            break
-        }
-        return ParseResult(grp_text, grp_p)
+        let grp: ParseResult = parse_ternary(g, p)
+        p = expect_tok(src, grp.next_pos, TokenKind.TokRParen, "')'")
+        return parse_postfix(g, p, "({grp.text})")
     }
 
-    // Keyboard input: onkey: <type>, onkey(<type>) or onkey(<prompt>, <type>).
-    // scan is another spelling of onkey.
-    if tok_primary.kind == TokenKind.TokOnkey {
-        p = tok_primary.next_pos
-        let tok_scan: Token = next_token(src, p)
-        p = tok_scan.next_pos
-        let prompt: str = ""
-        let tok_type: Token = next_token(src, p)
-        if tok_scan.kind == TokenKind.TokLParen && !is_primitive_type(tok_type.text) {
-            let prompt_res: ParseResult = parse_ternary(src, p)
-            prompt = prompt_res.text
-            let tok_comma: Token = next_token(src, prompt_res.next_pos)
-            tok_type = next_token(src, tok_comma.next_pos)
-        }
-        p = tok_type.next_pos
-        if tok_scan.kind == TokenKind.TokLParen {
-            let tok_scan_rp: Token = next_token(src, p)
-            p = tok_scan_rp.next_pos
-        }
-        let node_scan: ScanNode = ScanNode(tok_type.text, p)
-        let scan_code: str = gen_scan(node_scan)
-        if len(prompt) > 0 {
-            scan_code = "(printf(\"%s\", {prompt}), fflush(stdout), {scan_code})"
-        }
-        return ParseResult(scan_code, p)
+    if tok.kind == TokenKind.TokOnkey {
+        return parse_scan(g, start)
     }
 
-    if tok_primary.kind == TokenKind.TokIdent {
-        p = tok_primary.next_pos
+    if tok.kind == TokenKind.TokIdent {
+        let name: str = tok.text
+        let text: str = name
         let tok_peek: Token = next_token(src, p)
-        let res_text: str = ""
 
         // Function call: func(...) or Type(...) struct constructor
         if tok_peek.kind == TokenKind.TokLParen {
-            p = tok_peek.next_pos
-            let args_str: str = ""
-            let has_arg: bool = false
-            let tok_arg_first: Token = next_token(src, p)
-            if tok_arg_first.kind != TokenKind.TokRParen {
-                while true {
-                    let arg_res: ParseResult = parse_ternary(src, p)
-                    p = arg_res.next_pos
-
-                    if has_arg {
-                        args_str = "{args_str}, {arg_res.text}"
-                    }
-                    if !has_arg {
-                        args_str = arg_res.text
-                        has_arg = true
-                    }
-
-                    let sep_arg: Token = next_token(src, p)
-                    p = sep_arg.next_pos
-                    if sep_arg.kind == TokenKind.TokRParen {
-                        break
-                    }
-                }
-            }
-            if tok_arg_first.kind == TokenKind.TokRParen {
-                p = tok_arg_first.next_pos
-            }
-            if is_struct_name(src, tok_primary.text) {
-                let l_b: str = "{"
-                let r_b: str = "}"
-                res_text = "({tok_primary.text}){l_b}{args_str}{r_b}"
-            }
-            if !is_struct_name(src, tok_primary.text) {
-                res_text = "{tok_primary.text}({args_str})"
+            let call_args: ParseResult = parse_args(g, tok_peek.next_pos)
+            p = call_args.next_pos
+            if gen_mark(g, tok.pos) == mark_struct() {
+                text = "({name})" + "{" + call_args.text + "}"
+            } else {
+                text = "{name}({call_args.text})"
             }
         }
 
-        // Index access: arr[i]
-        if tok_peek.kind == TokenKind.TokLBracket {
-            p = tok_peek.next_pos
-            let idx_res: ParseResult = parse_idx_expr(src, p)
-            p = idx_res.next_pos
-            let tok_close: Token = next_token(src, p)
-            if tok_close.kind == TokenKind.TokDot {
-                let tok_dot2: Token = next_token(src, tok_close.next_pos)
-                if tok_dot2.kind == TokenKind.TokDot {
-                    p = tok_dot2.next_pos
-                    let end_res: ParseResult = parse_idx_expr(src, p)
-                    p = end_res.next_pos
-                    let tok_rb: Token = next_token(src, p)
-                    p = tok_rb.next_pos
-                    res_text = "stkt_str_slice({tok_primary.text}, {idx_res.text}, {end_res.text})"
-                }
-            }
-            if tok_close.kind != TokenKind.TokDot {
-                p = tok_close.next_pos
-                if is_slice_var(src, tok_primary.text) {
-                    res_text = "{tok_primary.text}.buf->data[{idx_res.text}]"
-                }
-                if !is_slice_var(src, tok_primary.text) {
-                    let node_access: IndexAccessNode = IndexAccessNode(tok_primary.text, idx_res.text, p)
-                    res_text = gen_index_access(node_access)
-                }
-            }
-        }
-
-        // Dot access: target.member or target.member(...)
+        // module.function(...) and Enum.Variant
         if tok_peek.kind == TokenKind.TokDot {
-            p = tok_peek.next_pos
-            let member_tok: Token = next_token(src, p)
-            p = member_tok.next_pos
-
-            let after_member: Token = next_token(src, p)
-
-            // Method or module function call: target.member(...)
-            if after_member.kind == TokenKind.TokLParen {
-                p = after_member.next_pos
-                let dot_args: str = ""
-                let dot_has_args: bool = false
-                let tok_first_arg: Token = next_token(src, p)
-
-                if tok_first_arg.kind != TokenKind.TokRParen {
-                    while true {
-                        let dot_arg_res: ParseResult = parse_ternary(src, p)
-                        p = dot_arg_res.next_pos
-
-                        if dot_has_args {
-                            dot_args = "{dot_args}, {dot_arg_res.text}"
-                        }
-                        if !dot_has_args {
-                            dot_args = dot_arg_res.text
-                            dot_has_args = true
-                        }
-
-                        let dot_sep: Token = next_token(src, p)
-                        p = dot_sep.next_pos
-                        if dot_sep.kind == TokenKind.TokRParen {
-                            break
-                        }
-                    }
-                }
-                if tok_first_arg.kind == TokenKind.TokRParen {
-                    p = tok_first_arg.next_pos
-                }
-
-                let target_name: str = tok_primary.text
-                let member_name: str = member_tok.text
-
-                // Module function: math.sqrt(x) -> math_sqrt(x) or C math function
-                if is_module_name(src, target_name) {
-                    if target_name == "math" && (member_name == "sqrt" || member_name == "pow" || member_name == "floor" || member_name == "ceil" || member_name == "sin" || member_name == "cos") {
-                        res_text = "{member_name}({dot_args})"
-                    }
-                    if target_name != "math" || (member_name != "sqrt" && member_name != "pow" && member_name != "floor" && member_name != "ceil" && member_name != "sin" && member_name != "cos") {
-                        res_text = "{target_name}_{member_name}({dot_args})"
-                    }
-                }
-
-                // Built-in hmap methods
-                if !is_module_name(src, target_name) && is_hmap_var(src, target_name) {
-                    let is_str_map: bool = is_hmap_str_str(src, target_name)
-                    if member_name == "set" {
-                        if is_str_map {
-                            res_text = "__stkt_map_set_str_str({target_name}, {dot_args})"
-                        }
-                        if !is_str_map {
-                            res_text = "__stkt_map_set_str_i32({target_name}, {dot_args})"
-                        }
-                    }
-                    if member_name == "has" {
-                        if is_str_map {
-                            res_text = "__stkt_map_has_str_str({target_name}, {dot_args})"
-                        }
-                        if !is_str_map {
-                            res_text = "__stkt_map_has_str_i32({target_name}, {dot_args})"
-                        }
-                    }
-                    if member_name == "keys" {
-                        if is_str_map {
-                            res_text = "__stkt_map_keys_str_str({target_name})"
-                        }
-                        if !is_str_map {
-                            res_text = "__stkt_map_keys_str_i32({target_name})"
-                        }
-                    }
-                    if member_name == "get" {
-                        if is_str_map {
-                            res_text = "__stkt_map_get_str_str({target_name}, {dot_args})"
-                        }
-                        if !is_str_map {
-                            res_text = "__stkt_map_get_str_i32({target_name}, {dot_args})"
-                        }
-                    }
-                }
-
-                // Built-in string methods
-                if !is_module_name(src, target_name) && !is_hmap_var(src, target_name) {
-                    if member_name == "trim" {
-                        res_text = "stkt_str_trim({target_name})"
-                    }
-                    if member_name == "split" {
-                        res_text = "stkt_str_split({target_name}, {dot_args})"
-                    }
-                    if member_name == "contains" {
-                        res_text = "stkt_str_contains({target_name}, {dot_args})"
-                    }
-                    if member_name != "trim" && member_name != "split" && member_name != "contains" {
-                        // Struct method: p.move(10) -> move(p, 10)
-                        if dot_has_args {
-                            dot_args = "{target_name}, {dot_args}"
-                        }
-                        if !dot_has_args {
-                            dot_args = target_name
-                        }
-                        res_text = "{member_name}({dot_args})"
-                    }
+            let member: Token = next_token(src, tok_peek.next_pos)
+            let mark: i32 = gen_mark(g, member.pos)
+            if mark == mark_module() || mark == mark_c_math() {
+                p = expect_tok(src, member.next_pos, TokenKind.TokLParen, "'('")
+                let mod_args: ParseResult = parse_args(g, p)
+                p = mod_args.next_pos
+                text = "{name}_{member.text}({mod_args.text})"
+                if mark == mark_c_math() {
+                    text = "{member.text}({mod_args.text})"
                 }
             }
-
-            if after_member.kind != TokenKind.TokLParen {
-                // Plain property / enum variant / struct field access: target.member
-                let node_acc: TypeAccessNode = TypeAccessNode(tok_primary.text, member_tok.text, p)
-                res_text = gen_typeaccess(src, node_acc)
+            if mark == mark_enum() {
+                p = member.next_pos
+                text = "{name}_{member.text}"
             }
         }
-
-        if tok_peek.kind != TokenKind.TokLParen && tok_peek.kind != TokenKind.TokLBracket && tok_peek.kind != TokenKind.TokDot {
-            res_text = tok_primary.text
-        }
-
-        // Postfix error handling chaining: .isok?(msg) and .or(fallback)
-        while true {
-            let peek_id_err: Token = next_token(src, p)
-            if peek_id_err.kind == TokenKind.TokDot {
-                let tok_id_mem: Token = next_token(src, peek_id_err.next_pos)
-                if tok_id_mem.kind == TokenKind.TokIsok || tok_id_mem.text == "isok?" {
-                    let tok_id_isok_lp: Token = next_token(src, tok_id_mem.next_pos)
-                    let msg_id_res: ParseResult = parse_primary(src, tok_id_isok_lp.next_pos)
-                    let tok_id_isok_rp: Token = next_token(src, msg_id_res.next_pos)
-                    let isok_id_node: IsOkNode = IsOkNode(res_text, msg_id_res.text, "", 0)
-                    res_text = gen_isok(isok_id_node)
-                    p = tok_id_isok_rp.next_pos
-                    continue
-                }
-                if tok_id_mem.text == "or" {
-                    let tok_id_or_lp: Token = next_token(src, tok_id_mem.next_pos)
-                    let fb_id_res: ParseResult = parse_primary(src, tok_id_or_lp.next_pos)
-                    let tok_id_or_rp: Token = next_token(src, fb_id_res.next_pos)
-                    let or_id_node: OrNode = OrNode(res_text, fb_id_res.text, "", 0)
-                    res_text = gen_or(or_id_node)
-                    p = tok_id_or_rp.next_pos
-                    continue
-                }
-            }
-            break
-        }
-
-        return ParseResult(res_text, p)
+        return parse_postfix(g, p, text)
     }
 
+    let found: str = token_name(tok)
+    stop_at(src, tok.pos, "expected a value, found {found}")
     return ParseResult("", p)
 }
 
-// Terms (* and /)
-export fn parse_term: ParseResult(src: str, start: i32) {
-    let res: ParseResult = parse_primary(src, start)
+// Binary operators, tightest first. C has the same order.
+export fn parse_term: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let res: ParseResult = parse_primary(g, start)
     while true {
         let op_tok: Token = next_token(src, res.next_pos)
-        if op_tok.kind != TokenKind.TokStar && op_tok.kind != TokenKind.TokSlash {
+        if op_tok.kind != TokenKind.TokStar && op_tok.kind != TokenKind.TokSlash && op_tok.kind != TokenKind.TokPercent {
             return res
         }
-        let rhs: ParseResult = parse_primary(src, op_tok.next_pos)
+        let rhs: ParseResult = parse_primary(g, op_tok.next_pos)
         let combined: str = "{res.text} {op_tok.text} {rhs.text}"
+        // A number as divisor is checked before the program runs
+        let rhs_text: str = rhs.text
+        if op_tok.kind != TokenKind.TokStar && !is_digit(rhs_text[0]) {
+            let div_line: i32 = diag_line(src, op_tok.pos)
+            combined = "STKT_DIV({res.text}, {op_tok.text}, {rhs.text}, {div_line})"
+        }
         res = ParseResult(combined, rhs.next_pos)
     }
     return res
 }
 
-export fn is_str_operand: bool(src: str, expr: str) {
-    if len(expr) >= 2 && expr[0] == '"' {
-        return true
+// Only digits and operators: a value C can use as the size of an array
+export fn is_number_text: bool(text: str) {
+    let n: i32 = len(text)
+    let i: i32 = 0
+    while i < n {
+        let ch: char = text[i]
+        if is_alpha(ch) || ch == '"' || ch == '\'' || ch == '[' {
+            return false
+        }
+        i = i + 1
     }
-    if expr.contains(".text") || expr.contains("stkt_str_") || expr.contains("stkt_format(") || expr.contains("read_text(") || expr.contains("to_c_type(") {
-        return true
-    }
-    let t: str = find_var_type(src, expr)
-    if t == "str" {
-        return true
-    }
-    return false
+    return true
 }
 
-export fn parse_additive: ParseResult(src: str, start: i32) {
-    let res: ParseResult = parse_term(src, start)
+export fn parse_additive: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let res: ParseResult = parse_term(g, start)
     while true {
         let op_tok: Token = next_token(src, res.next_pos)
         if op_tok.kind != TokenKind.TokPlus && op_tok.kind != TokenKind.TokMinus {
             return res
         }
-        let rhs: ParseResult = parse_term(src, op_tok.next_pos)
-        let is_s: bool = is_str_operand(src, res.text) || is_str_operand(src, rhs.text)
-        let combined: str = ""
-        if is_s && op_tok.kind == TokenKind.TokPlus {
-            combined = "stkt_str_concat({res.text}, {rhs.text})"
-        }
-        if !is_s || op_tok.kind != TokenKind.TokPlus {
-            combined = "{res.text} {op_tok.text} {rhs.text}"
+        let rhs: ParseResult = parse_term(g, op_tok.next_pos)
+        let combined: str = "{res.text} {op_tok.text} {rhs.text}"
+        if op_tok.kind == TokenKind.TokPlus && !(is_number_text(res.text) && is_number_text(rhs.text)) {
+            combined = "STKT_ADD({res.text}, {rhs.text})"
         }
         res = ParseResult(combined, rhs.next_pos)
     }
     return res
 }
 
-export fn parse_relational: ParseResult(src: str, start: i32) {
-    let res: ParseResult = parse_additive(src, start)
+export fn parse_shift: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let res: ParseResult = parse_additive(g, start)
+    while true {
+        let op_tok: Token = next_token(src, res.next_pos)
+        if op_tok.kind != TokenKind.TokShl && op_tok.kind != TokenKind.TokShr {
+            return res
+        }
+        let rhs: ParseResult = parse_additive(g, op_tok.next_pos)
+        let combined: str = "({res.text}) {op_tok.text} ({rhs.text})"
+        res = ParseResult(combined, rhs.next_pos)
+    }
+    return res
+}
+
+// Comparisons and logic are cast to bool: in C they would be plain ints
+export fn parse_relational: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let res: ParseResult = parse_shift(g, start)
     while true {
         let op_tok: Token = next_token(src, res.next_pos)
         if op_tok.kind != TokenKind.TokGt && op_tok.kind != TokenKind.TokLt && op_tok.kind != TokenKind.TokGe && op_tok.kind != TokenKind.TokLe {
             return res
         }
-        let rhs: ParseResult = parse_additive(src, op_tok.next_pos)
-        let combined: str = "{res.text} {op_tok.text} {rhs.text}"
+        let rhs: ParseResult = parse_shift(g, op_tok.next_pos)
+        let combined: str = "(bool)({res.text} {op_tok.text} {rhs.text})"
         res = ParseResult(combined, rhs.next_pos)
     }
     return res
 }
 
-export fn parse_equality: ParseResult(src: str, start: i32) {
-    let res: ParseResult = parse_relational(src, start)
+export fn parse_equality: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let res: ParseResult = parse_relational(g, start)
     while true {
         let op_tok: Token = next_token(src, res.next_pos)
         if op_tok.kind != TokenKind.TokEq && op_tok.kind != TokenKind.TokNe {
             return res
         }
-        let rhs: ParseResult = parse_relational(src, op_tok.next_pos)
-        let is_s: bool = is_str_operand(src, res.text) || is_str_operand(src, rhs.text)
-        let combined: str = ""
-        if is_s && op_tok.kind == TokenKind.TokEq {
-            combined = "(strcmp({res.text}, {rhs.text}) == 0)"
-        }
-        if is_s && op_tok.kind == TokenKind.TokNe {
-            combined = "(strcmp({res.text}, {rhs.text}) != 0)"
-        }
-        if !is_s {
-            combined = "{res.text} {op_tok.text} {rhs.text}"
+        let rhs: ParseResult = parse_relational(g, op_tok.next_pos)
+        let combined: str = "(bool)STKT_EQ({res.text}, {rhs.text})"
+        if op_tok.kind == TokenKind.TokNe {
+            combined = "(bool)!STKT_EQ({res.text}, {rhs.text})"
         }
         res = ParseResult(combined, rhs.next_pos)
     }
     return res
 }
 
-export fn parse_logical_and: ParseResult(src: str, start: i32) {
-    let res: ParseResult = parse_equality(src, start)
+export fn parse_bit_and: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let res: ParseResult = parse_equality(g, start)
+    while true {
+        let op_tok: Token = next_token(src, res.next_pos)
+        if op_tok.kind != TokenKind.TokAmp {
+            return res
+        }
+        let rhs: ParseResult = parse_equality(g, op_tok.next_pos)
+        let combined: str = "({res.text}) & ({rhs.text})"
+        res = ParseResult(combined, rhs.next_pos)
+    }
+    return res
+}
+
+export fn parse_bit_xor: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let res: ParseResult = parse_bit_and(g, start)
+    while true {
+        let op_tok: Token = next_token(src, res.next_pos)
+        if op_tok.kind != TokenKind.TokCaret {
+            return res
+        }
+        let rhs: ParseResult = parse_bit_and(g, op_tok.next_pos)
+        let combined: str = "({res.text}) ^ ({rhs.text})"
+        res = ParseResult(combined, rhs.next_pos)
+    }
+    return res
+}
+
+export fn parse_bit_or: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let res: ParseResult = parse_bit_xor(g, start)
+    while true {
+        let op_tok: Token = next_token(src, res.next_pos)
+        if op_tok.kind != TokenKind.TokPipe {
+            return res
+        }
+        let rhs: ParseResult = parse_bit_xor(g, op_tok.next_pos)
+        let combined: str = "({res.text}) | ({rhs.text})"
+        res = ParseResult(combined, rhs.next_pos)
+    }
+    return res
+}
+
+export fn parse_logical_and: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let res: ParseResult = parse_bit_or(g, start)
     while true {
         let op_tok: Token = next_token(src, res.next_pos)
         if op_tok.kind != TokenKind.TokAnd {
             return res
         }
-        let rhs: ParseResult = parse_equality(src, op_tok.next_pos)
-        let combined: str = "{res.text} && {rhs.text}"
+        let rhs: ParseResult = parse_bit_or(g, op_tok.next_pos)
+        let combined: str = "(bool)({res.text} && {rhs.text})"
         res = ParseResult(combined, rhs.next_pos)
     }
     return res
 }
 
-export fn parse_expr: ParseResult(src: str, start: i32) {
-    let res: ParseResult = parse_logical_and(src, start)
+export fn parse_expr: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let res: ParseResult = parse_logical_and(g, start)
     while true {
         let op_tok: Token = next_token(src, res.next_pos)
         if op_tok.kind != TokenKind.TokOr {
             return res
         }
-        let rhs: ParseResult = parse_logical_and(src, op_tok.next_pos)
-        let combined: str = "{res.text} || {rhs.text}"
+        let rhs: ParseResult = parse_logical_and(g, op_tok.next_pos)
+        let combined: str = "(bool)({res.text} || {rhs.text})"
         res = ParseResult(combined, rhs.next_pos)
     }
     return res
 }
 
-// Ternary Expression : x > 10 ? true : false
-export fn parse_ternary: ParseResult(src: str, start: i32) {
-    let p: i32 = start
-    let cond: ParseResult = parse_expr(src, p)
-    p = cond.next_pos
-
-    let tok_ternary: Token = next_token(src, p)
+// Any expression, including the ternary: x > 10 ? true : false
+export fn parse_ternary: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let cond: ParseResult = parse_expr(g, start)
+    let tok_ternary: Token = next_token(src, cond.next_pos)
     if tok_ternary.kind != TokenKind.TokQuestion {
         return cond
     }
-    p = tok_ternary.next_pos
-
-    let true_res: ParseResult = parse_expr(src, p)
-    p = true_res.next_pos
-    let true_str: str = true_res.text
-
-    let tok_colon: Token = next_token(src, p)
-    p = tok_colon.next_pos
-
-    let false_res: ParseResult = parse_expr(src, p)
-    p = false_res.next_pos
-    let false_str: str = false_res.text
-
-    let n_ternary: TernaryNode = TernaryNode(cond.text, true_str, false_str, p)
-    return ParseResult(gen_ternary(n_ternary), p)
+    let true_res: ParseResult = parse_ternary(g, tok_ternary.next_pos)
+    let p: i32 = expect_tok(src, true_res.next_pos, TokenKind.TokColon, "':'")
+    let false_res: ParseResult = parse_ternary(g, p)
+    let n_ternary: TernaryNode = TernaryNode(cond.text, true_res.text, false_res.text, false_res.next_pos)
+    return ParseResult(gen_ternary(n_ternary), false_res.next_pos)
 }
 
-// Variable Declaration Parser: let <ident>[: <type>] = <val>
-export fn parse_let: LetNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_let: Token = next_token(src, p)
-    p = tok_let.next_pos
-
-    let tok_ident: Token = next_token(src, p)
-    p = tok_ident.next_pos
-
-    let tok_next: Token = next_token(src, p)
-    p = tok_next.next_pos
-
-    let type_name: str = "i32"
-
-    // Optional type annotation: let x: type = val
-    if tok_next.kind == TokenKind.TokColon {
-        let tok_t: Token = next_token(src, p)
-        p = tok_t.next_pos
-        type_name = tok_t.text
-
-        if tok_t.kind == TokenKind.TokLBracket {
-            let tok_elem: Token = next_token(src, p)
-            p = tok_elem.next_pos
-            let tok_rb: Token = next_token(src, p)
-            p = tok_rb.next_pos
-            type_name = "[{tok_elem.text}]"
-        }
-
-        if tok_t.text == "hmap" {
-            p = tok_t.next_pos
-            // Consume [
-            let tok_lb_m: Token = next_token(src, p)
-            p = tok_lb_m.next_pos
-            // Consume key type
-            let tok_k_t: Token = next_token(src, p)
-            p = tok_k_t.next_pos
-            // Consume : or ,
-            let tok_sep_m: Token = next_token(src, p)
-            p = tok_sep_m.next_pos
-            // Consume val type
-            let tok_v_t: Token = next_token(src, p)
-            p = tok_v_t.next_pos
-            // Consume ]
-            let tok_rb_m: Token = next_token(src, p)
-            p = tok_rb_m.next_pos
-
-            // Consume '='
-            let tok_eq_m: Token = next_token(src, p)
-            p = tok_eq_m.next_pos
-
-            // Consume '{}', '{' '}', or 'hmap()'
-            let tok_val_m: Token = next_token(src, p)
-            p = tok_val_m.next_pos
-            if tok_val_m.kind == TokenKind.TokLBrace {
-                let tok_peek_rb: Token = next_token(src, p)
-                if tok_peek_rb.kind == TokenKind.TokRBrace {
-                    p = tok_peek_rb.next_pos
-                }
-            }
-            if tok_val_m.text == "hmap" || tok_val_m.kind == TokenKind.TokHMap {
-                let tok_lp_m: Token = next_token(src, p)
-                if tok_lp_m.kind == TokenKind.TokLParen {
-                    p = tok_lp_m.next_pos
-                    let tok_rp_m: Token = next_token(src, p)
-                    if tok_rp_m.kind == TokenKind.TokRParen {
-                        p = tok_rp_m.next_pos
-                    }
-                }
-            }
-
-            let map_init_val: str = "__stkt_map_create_str_i32()"
-            let map_c_type: str = "__stkt_map_str_i32*"
-            if tok_v_t.text == "str" {
-                map_init_val = "__stkt_map_create_str_str()"
-                map_c_type = "__stkt_map_str_str*"
-            }
-            return LetNode(tok_ident.text, map_c_type, map_init_val, p)
-        }
-
-        // Check for str[N]
-        let tok_peek: Token = next_token(src, p)
-        if tok_peek.kind == TokenKind.TokLBracket {
-            p = tok_peek.next_pos
-            let tok_num: Token = next_token(src, p)
-            p = tok_num.next_pos
-            let tok_close: Token = next_token(src, p)
-            p = tok_close.next_pos
-            let cap: i32 = tok_num.val
-            type_name = "{tok_t.text}[{cap}]"
-        }
-
-        // Consume '=' (absent in a declaration without an initializer)
-        let tok_eq: Token = next_token(src, p)
-        if tok_eq.kind != TokenKind.TokAssign {
-            return LetNode(tok_ident.text, type_name, "", p)
-        }
-        p = tok_eq.next_pos
-    }
-
-    let expr_res: ParseResult = parse_ternary(src, p)
-    p = expr_res.next_pos
-
-    let str_val: str = expr_res.text
-
-    // Infer type if not explicitly annotated
-    if tok_next.kind != TokenKind.TokColon {
-        if len(str_val) > 0 && str_val[0..1] == "\"" {
-            type_name = "str"
-        }
-        if len(str_val) > 0 && str_val[0..1] == "'" {
-            type_name = "char"
-        }
-        if str_val == "true" || str_val == "false" {
-            type_name = "bool"
-        }
-        // Anything else that is not an integer literal takes the type of its value
-        if type_name == "i32" && len(str_val) > 0 && (!is_digit(str_val[0]) || str_val.contains(".")) {
-            type_name = "__auto_type"
-        }
-    }
-
-    return LetNode(tok_ident.text, type_name, str_val, p)
-}
-
-// Array Declaration Parser: let A[5]: i32 = [1, 2, 3, 4, 5]
-export fn parse_array_decl: ArrayDeclNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_let: Token = next_token(src, p)
-    p = tok_let.next_pos
-
-    let tok_name: Token = next_token(src, p)
-    p = tok_name.next_pos
-
-    let tok_lbracket: Token = next_token(src, p)
-    p = tok_lbracket.next_pos
-
-    let tok_size: Token = next_token(src, p)
-    p = tok_size.next_pos
-    let size_val: str = tok_size.text
-
-    let tok_rbracket: Token = next_token(src, p)
-    p = tok_rbracket.next_pos
-
-    let tok_colon: Token = next_token(src, p)
-    p = tok_colon.next_pos
-
-    let tok_type: Token = next_token(src, p)
-    p = tok_type.next_pos
-    let type_name: str = tok_type.text
-
-    let elems_str: str = ""
-    let tok_peek: Token = next_token(src, p)
-    if tok_peek.kind == TokenKind.TokAssign {
-        p = tok_peek.next_pos
-        let elems_res: ParseResult = parse_primary(src, p)
-        p = elems_res.next_pos
-        elems_str = elems_res.text
-    }
-
-    return ArrayDeclNode(tok_name.text, size_val, type_name, elems_str, p)
-}
-
-// Assignment Parser: <ident> = <expr>
-export fn parse_assign: AssignNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_ident: Token = next_token(src, p)
-    p = tok_ident.next_pos
-
-    let tok_assign: Token = next_token(src, p)
-    p = tok_assign.next_pos
-
-    let val_res: ParseResult = parse_ternary(src, p)
-    p = val_res.next_pos
-
-    return AssignNode(tok_ident.text, val_res.text, p)
-}
-
-// Array Element Assignment Parser: arr[i] = val
-export fn parse_index_assign: IndexAssignNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_name: Token = next_token(src, p)
-    p = tok_name.next_pos
-
-    let tok_lbracket: Token = next_token(src, p)
-    p = tok_lbracket.next_pos
-
-    let idx_res: ParseResult = parse_primary(src, p)
-    p = idx_res.next_pos
-
-    let tok_rbracket: Token = next_token(src, p)
-    p = tok_rbracket.next_pos
-
-    let tok_eq: Token = next_token(src, p)
-    p = tok_eq.next_pos
-
-    let val_res: ParseResult = parse_ternary(src, p)
-    p = val_res.next_pos
-
-    return IndexAssignNode(tok_name.text, idx_res.text, val_res.text, p)
-}
-
-// Function Call Statement Parser: add(1, 2)
-export fn parse_call: CallNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_name: Token = next_token(src, p)
-    p = tok_name.next_pos
-
-    let tok_lparen: Token = next_token(src, p)
-    p = tok_lparen.next_pos
-
-    let args_str: str = ""
-    let has_arg: bool = false
+// Elements of [a, b] as one STKT_SLICE_APPEND statement each
+export fn parse_slice_elems: ParseResult(g: GenCtx, start: i32, name: str) {
+    let src: str = g.src
+    let p: i32 = expect_tok(src, start, TokenKind.TokLBracket, "'['")
+    let code: str = ""
     let tok_first: Token = next_token(src, p)
-    if tok_first.kind != TokenKind.TokRParen {
-        while true {
-            let arg_res: ParseResult = parse_ternary(src, p)
-            p = arg_res.next_pos
+    if tok_first.kind == TokenKind.TokRBracket {
+        return ParseResult("", tok_first.next_pos)
+    }
+    while true {
+        let elem: ParseResult = parse_ternary(g, p)
+        p = elem.next_pos
+        code = "{code}    STKT_SLICE_APPEND({name}, ({elem.text}));\n"
+        let tok_sep: Token = next_token(src, p)
+        if tok_sep.kind != TokenKind.TokComma {
+            break
+        }
+        p = tok_sep.next_pos
+    }
+    p = expect_tok(src, p, TokenKind.TokRBracket, "',' or ']'")
+    return ParseResult(code, p)
+}
 
-            if has_arg {
-                args_str = "{args_str}, {arg_res.text}"
-            }
-            if !has_arg {
-                args_str = arg_res.text
-                has_arg = true
-            }
+// Fixed-size array: let A[5]: i32 = [1, 2, 3, 4, 5]
+export fn parse_array_decl: StmtResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let tok_let: Token = next_token(src, start)
+    let tok_name: Token = next_token(src, tok_let.next_pos)
+    let p: i32 = expect_tok(src, tok_name.next_pos, TokenKind.TokLBracket, "'['")
+    let size: ParseResult = parse_ternary(g, p)
+    p = expect_tok(src, size.next_pos, TokenKind.TokRBracket, "']'")
+    p = expect_tok(src, p, TokenKind.TokColon, "':'")
+    let elem_type: ParseResult = parse_type(src, p)
+    p = elem_type.next_pos
+    let elems: str = ""
+    let tok_assign: Token = next_token(src, p)
+    if tok_assign.kind == TokenKind.TokAssign {
+        let init: ParseResult = parse_ternary(g, tok_assign.next_pos)
+        elems = init.text
+        p = init.next_pos
+    }
+    // C needs a plain number to fill an array with a list
+    let size_text: str = size.text
+    if !is_number_text(size_text) {
+        let size_line: i32 = diag_line(src, tok_name.pos)
+        size_text = "__stkt_size({size.text}, STKT_FILE, {size_line})"
+    }
+    let node: ArrayDeclNode = ArrayDeclNode(tok_name.text, size_text, elem_type.text, elems, p)
+    return StmtResult(gen_array_decl(node), p)
+}
 
-            let sep: Token = next_token(src, p)
-            p = sep.next_pos
-            if sep.kind == TokenKind.TokRParen {
-                break
+// Variable: let <name>[: <type>] [= <value>]
+export fn parse_let: StmtResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let tok_let: Token = next_token(src, start)
+    let tok_name: Token = next_token(src, tok_let.next_pos)
+    let name: str = tok_name.text
+    let p: i32 = expect_tok(src, tok_let.next_pos, TokenKind.TokIdent, "a name")
+    let tok_next: Token = next_token(src, p)
+    if tok_next.kind == TokenKind.TokLBracket {
+        return parse_array_decl(g, start)
+    }
+
+    // Without a type the variable gets the type of its value
+    if tok_next.kind != TokenKind.TokColon {
+        p = expect_tok(src, p, TokenKind.TokAssign, "':' or '='")
+        let inferred: ParseResult = parse_ternary(g, p)
+        let is_int: bool = true
+        let k: i32 = 0
+        let inferred_text: str = inferred.text
+        while k < len(inferred_text) {
+            if !is_digit(inferred_text[k]) {
+                is_int = false
             }
+            k = k + 1
+        }
+        let auto_type: str = "__auto_type"
+        if is_int {
+            auto_type = "int32_t"
+        }
+        let auto_node: LetNode = LetNode(name, auto_type, inferred_text, inferred.next_pos)
+        return StmtResult(gen_let(auto_node), inferred.next_pos)
+    }
+
+    let tok_type: Token = next_token(src, tok_next.next_pos)
+    let tok_bracket: Token = next_token(src, tok_type.next_pos)
+    let c_type: ParseResult = parse_type(src, tok_next.next_pos)
+    p = c_type.next_pos
+    let tok_eq: Token = next_token(src, p)
+    let has_value: bool = tok_eq.kind == TokenKind.TokAssign
+    let tok_value: Token = tok_eq
+    if has_value {
+        p = tok_eq.next_pos
+        tok_value = next_token(src, p)
+    }
+
+    // Stack string: str[N] holds N characters and the closing zero
+    if tok_type.text == "str" && tok_bracket.kind == TokenKind.TokLBracket {
+        let tok_cap: Token = next_token(src, tok_bracket.next_pos)
+        if !has_value {
+            return StmtResult("    char {name}[{tok_cap.text} + 1] = " + "{" + "0};", p)
+        }
+        let after_value: Token = next_token(src, tok_value.next_pos)
+        if tok_value.kind != TokenKind.TokStr || after_value.kind == TokenKind.TokPlus || after_value.kind == TokenKind.TokDot {
+            stop_at(src, tok_value.pos, "only a plain string can fill a str[N] yet")
+        }
+        return StmtResult("    char {name}[{tok_cap.text} + 1] = {tok_value.text};", tok_value.next_pos)
+    }
+
+    // New list: empty, or filled from a literal
+    if tok_type.kind == TokenKind.TokLBracket && (!has_value || tok_value.kind == TokenKind.TokLBracket) {
+        let elems_code: str = ""
+        if has_value {
+            let elems: ParseResult = parse_slice_elems(g, p, name)
+            elems_code = elems.text
+            p = elems.next_pos
+        }
+        let n_slice: SliceDeclNode = SliceDeclNode(name, c_type.text, elems_code, p)
+        return StmtResult(gen_slice_decl(n_slice), p)
+    }
+
+    // New map: {} or hmap()
+    if tok_type.kind == TokenKind.TokHMap && (!has_value || tok_value.kind == TokenKind.TokLBrace || tok_value.kind == TokenKind.TokHMap) {
+        if has_value && tok_value.kind == TokenKind.TokLBrace {
+            p = expect_tok(src, tok_value.next_pos, TokenKind.TokRBrace, "'}' (a map starts empty)")
+        }
+        if has_value && tok_value.kind == TokenKind.TokHMap {
+            p = expect_tok(src, tok_value.next_pos, TokenKind.TokLParen, "'('")
+            p = expect_tok(src, p, TokenKind.TokRParen, "')'")
+        }
+        let create: str = "__stkt_map_create_str_i32()"
+        if c_type.text == "__stkt_map_str_str*" {
+            create = "__stkt_map_create_str_str()"
+        }
+        let map_node: LetNode = LetNode(name, c_type.text, create, p)
+        return StmtResult(gen_let(map_node), p)
+    }
+
+    let value: str = ""
+    if has_value {
+        let value_res: ParseResult = parse_ternary(g, p)
+        value = value_res.text
+        p = value_res.next_pos
+    }
+    let node: LetNode = LetNode(name, c_type.text, value, p)
+    return StmtResult(gen_let(node), p)
+}
+
+// const <name>: <type> = <value>
+export fn parse_const: StmtResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let tok_const: Token = next_token(src, start)
+    let tok_name: Token = next_token(src, tok_const.next_pos)
+    let p: i32 = expect_tok(src, tok_const.next_pos, TokenKind.TokIdent, "a name")
+    p = expect_tok(src, p, TokenKind.TokColon, "':'")
+    let c_type: ParseResult = parse_type(src, p)
+    p = expect_tok(src, c_type.next_pos, TokenKind.TokAssign, "'='")
+    let value: ParseResult = parse_ternary(g, p)
+    let node: ConstNode = ConstNode(tok_name.text, c_type.text, value.text, value.next_pos)
+    return StmtResult(gen_const(node), value.next_pos)
+}
+
+// append(list, value)
+export fn parse_append: StmtResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let tok_append: Token = next_token(src, start)
+    let p: i32 = expect_tok(src, tok_append.next_pos, TokenKind.TokLParen, "'('")
+    let list: ParseResult = parse_ternary(g, p)
+    p = expect_tok(src, list.next_pos, TokenKind.TokComma, "','")
+    let value: ParseResult = parse_ternary(g, p)
+    p = expect_tok(src, value.next_pos, TokenKind.TokRParen, "')'")
+    let node: AppendNode = AppendNode(list.text, value.text, p)
+    return StmtResult(gen_append(node), p)
+}
+
+// Name, field or element = value, or an expression on its own such as a call
+export fn parse_expr_stmt: StmtResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let target: ParseResult = parse_ternary(g, start)
+    let tok_assign: Token = next_token(src, target.next_pos)
+    if tok_assign.kind != TokenKind.TokAssign {
+        return StmtResult("    {target.text};", target.next_pos)
+    }
+    let value: ParseResult = parse_ternary(g, tok_assign.next_pos)
+    let target_text: str = target.text
+    let value_text: str = value.text
+    if target_text.contains("STKT_ITEM(") && value_text.contains("(") {
+        // The value comes first: working it out can make the list grow
+        return StmtResult("    ({ __auto_type __val = ({value_text}); {target_text} = __val; });", value.next_pos)
+    }
+    let node: AssignNode = AssignNode(target.text, value.text, value.next_pos)
+    return StmtResult(gen_assign(node), value.next_pos)
+}
+
+// return [<value>]
+export fn parse_return: StmtResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let tok_ret: Token = next_token(src, start)
+    let p: i32 = tok_ret.next_pos
+    let tok_value: Token = next_token(src, p)
+    let value: str = ""
+    if starts_value(tok_value.kind) {
+        let value_res: ParseResult = parse_ternary(g, p)
+        value = value_res.text
+        p = value_res.next_pos
+    }
+    let node: ReturnNode = ReturnNode(value, p)
+    return StmtResult(gen_return(node), p)
+}
+
+// Struct: type Point { x: i32, y: i32 }. The commas may be left out.
+export fn parse_typedecl: TypeDeclNode(src: str, start: i32) {
+    let tok_type_kw: Token = next_token(src, start)
+    let tok_ident: Token = next_token(src, tok_type_kw.next_pos)
+    let p: i32 = expect_tok(src, tok_type_kw.next_pos, TokenKind.TokIdent, "a name")
+    p = expect_tok(src, p, TokenKind.TokLBrace, "'{'")
+    let fields: str = ""
+    let inits: str = ""
+    while true {
+        let tok_field: Token = next_token(src, p)
+        if tok_field.kind == TokenKind.TokRBrace {
+            p = tok_field.next_pos
+            break
+        }
+        // Keywords such as step and type are fine as field names
+        if !is_word(tok_field.text) || tok_field.kind == TokenKind.TokUnknown {
+            let found: str = token_name(tok_field)
+            stop_at(src, tok_field.pos, "expected a field name or '}', found {found}")
+        }
+        p = expect_tok(src, tok_field.next_pos, TokenKind.TokColon, "':'")
+        let field_type: ParseResult = parse_type(src, p)
+        p = field_type.next_pos
+        let field_node: FieldNode = FieldNode(tok_field.text, field_type.text, p)
+        let field_code: str = gen_field(field_node)
+        fields = "{fields}{field_code}\n"
+        let first: str = gen_default(field_type.text)
+        inits = "{inits}__v.{tok_field.text} = {first}; "
+        let tok_sep: Token = next_token(src, p)
+        if tok_sep.kind == TokenKind.TokComma {
+            p = tok_sep.next_pos
         }
     }
-    if tok_first.kind == TokenKind.TokRParen {
-        p = tok_first.next_pos
+    return TypeDeclNode(tok_ident.text, fields, inits, p)
+}
+
+// enum Color { Red, Green }
+export fn parse_enum: EnumNode(src: str, start: i32) {
+    let tok_enum_kw: Token = next_token(src, start)
+    let tok_ident: Token = next_token(src, tok_enum_kw.next_pos)
+    let enum_ident: str = tok_ident.text
+    let p: i32 = expect_tok(src, tok_enum_kw.next_pos, TokenKind.TokIdent, "a name")
+    p = expect_tok(src, p, TokenKind.TokLBrace, "'{'")
+    let variants: str = ""
+    while true {
+        let tok_variant: Token = next_token(src, p)
+        if tok_variant.kind == TokenKind.TokRBrace {
+            p = tok_variant.next_pos
+            break
+        }
+        p = expect_tok(src, p, TokenKind.TokIdent, "a name or '}'")
+        variants = "{variants}    {enum_ident}_{tok_variant.text},\n"
+        let tok_sep: Token = next_token(src, p)
+        if tok_sep.kind == TokenKind.TokComma {
+            p = tok_sep.next_pos
+        }
     }
-
-    return CallNode(tok_name.text, args_str, p)
+    return EnumNode(enum_ident, variants, p)
 }
 
-// Output Statement Parser: onscreen <expr>
-export fn parse_onscreen: PrintNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_os: Token = next_token(src, p)
-    p = tok_os.next_pos
-
-    let val_res: ParseResult = parse_expr(src, p)
-    p = val_res.next_pos
-
-    let type_name: str = find_var_type(src, val_res.text)
-    return PrintNode(val_res.text, type_name, p)
-}
-
-// Return Statement Parser: return [<expr>]
-export fn parse_return: ReturnNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_ret: Token = next_token(src, p)
-    p = tok_ret.next_pos
-
-    let expr_res: ParseResult = parse_ternary(src, p)
-    p = expr_res.next_pos
-
-    return ReturnNode(expr_res.text, p)
-}
-
-// Break Parser: break
-export fn parse_break: BreakNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_break: Token = next_token(src, p)
-    p = tok_break.next_pos
-    return BreakNode(p)
-}
-
-// Continue Parser: continue
-export fn parse_continue: ContinueNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_cont: Token = next_token(src, p)
-    p = tok_cont.next_pos
-    return ContinueNode(p)
-}
-
-// FIX 5: Constant Parser — value now uses parse_ternary (was single token only)
-// const <name>: <type_name> = <value>
-export fn parse_const: ConstNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_const: Token = next_token(src, p)
-    p = tok_const.next_pos
-
-    let tok_name: Token = next_token(src, p)
-    p = tok_name.next_pos
-    let name_str: str = tok_name.text
-
-    let tok_colon: Token = next_token(src, p)
-    p = tok_colon.next_pos
-
-    let tok_type: Token = next_token(src, p)
-    p = tok_type.next_pos
-    let c_type: str = to_c_type(tok_type.text)
-
-    let tok_assign: Token = next_token(src, p)
-    p = tok_assign.next_pos
-
-    // FIX: was next_token (single token) — now parse_ternary (full expression)
-    let val_res: ParseResult = parse_ternary(src, p)
-    p = val_res.next_pos
-
-    return ConstNode(name_str, c_type, val_res.text, p)
-}
-
-// Collect tokens into a string until a ';' is found (the ';' is consumed).
-export fn collect_until_semi: ParseResult(src: str, start: i32) {
-    let p: i32 = start
-    let text: str = ""
-    let has_text: bool = false
+// { statements }
+export fn parse_block: StmtResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let p: i32 = expect_tok(src, start, TokenKind.TokLBrace, "'{'")
+    let body: str = ""
     while true {
         let tok: Token = next_token(src, p)
-        if tok.kind == TokenKind.TokSemicolon || tok.kind == TokenKind.TokEof {
+        if tok.kind == TokenKind.TokRBrace {
             p = tok.next_pos
             break
         }
-        if has_text {
-            text = "{text} {tok.text}"
+        if tok.kind == TokenKind.TokEof {
+            stop_at(src, tok.pos, "expected '}', found the end of the file")
         }
-        if !has_text {
-            text = tok.text
-            has_text = true
-        }
-        p = tok.next_pos
+        let stmt: StmtResult = parse_stmt(g, p)
+        p = stmt.next_pos
+        body = "{body}    {stmt.code}\n"
     }
-    return ParseResult(text, p)
+    return StmtResult(body, p)
 }
 
-// C-style for initializer: either an assignment to an existing variable, or a
-// declaration scoped to the loop: let i: i32 = 0. The ';' is consumed.
-export fn parse_for_init: ParseResult(src: str, start: i32) {
-    let tok_let: Token = next_token(src, start)
-    if tok_let.kind != TokenKind.TokLet {
-        return collect_until_semi(src, start)
+// if <cond> { } [else if <cond> { }] [else { }]
+export fn parse_if: StmtResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let tok_if: Token = next_token(src, start)
+    let cond: ParseResult = parse_expr(g, tok_if.next_pos)
+    let then_block: StmtResult = parse_block(g, cond.next_pos)
+    let p: i32 = then_block.next_pos
+    let else_body: str = ""
+    let tok_else: Token = next_token(src, p)
+    if tok_else.kind == TokenKind.TokElse {
+        let tok_after: Token = next_token(src, tok_else.next_pos)
+        let else_part: StmtResult = then_block
+        if tok_after.kind == TokenKind.TokIf {
+            else_part = parse_if(g, tok_else.next_pos)
+            else_body = "    {else_part.code}\n"
+        } else {
+            else_part = parse_block(g, tok_else.next_pos)
+            else_body = else_part.code
+        }
+        p = else_part.next_pos
     }
-    let tok_name: Token = next_token(src, tok_let.next_pos)
-    let p: i32 = tok_name.next_pos
-    let c_type: str = "int32_t"
-    let tok_colon: Token = next_token(src, p)
-    if tok_colon.kind == TokenKind.TokColon {
-        let tok_type: Token = next_token(src, tok_colon.next_pos)
-        c_type = to_c_type(tok_type.text)
-        p = tok_type.next_pos
-    }
-    let rest: ParseResult = collect_until_semi(src, p)
-    return ParseResult("{c_type} {tok_name.text} {rest.text}", rest.next_pos)
+    let node: IfNode = IfNode(cond.text, then_block.code, else_body, p)
+    return StmtResult(gen_if(node), p)
 }
 
-// Collect tokens into a string until '{' or ')' is reached (terminator is NOT consumed).
-export fn collect_until_brace: ParseResult(src: str, start: i32) {
-    let p: i32 = start
-    let text: str = ""
-    let has_text: bool = false
-    while true {
-        let tok: Token = next_token(src, p)
-        if tok.kind == TokenKind.TokLBrace || tok.kind == TokenKind.TokRParen || tok.kind == TokenKind.TokEof {
-            break
-        }
-        if has_text {
-            text = "{text} {tok.text}"
-        }
-        if !has_text {
-            text = tok.text
-            has_text = true
-        }
-        p = tok.next_pos
-    }
-    return ParseResult(text, p)
-}
-
-export fn parse_field: FieldNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_field_ident: Token = next_token(src, p)
-    p = tok_field_ident.next_pos
-    let field_ident: str = tok_field_ident.text
-
-    let tok_colon: Token = next_token(src, p)
-    p = tok_colon.next_pos
-
-    let type_token: Token = next_token(src, p)
-    p = type_token.next_pos
-    let type_str: str = type_token.text
-
-    let c_type_str: str = to_c_type(type_str)
-
-    let tok_sep: Token = next_token(src, p)
-    if tok_sep.kind == TokenKind.TokComma {
-        p = tok_sep.next_pos
-    }
-
-    return FieldNode(field_ident, c_type_str, p)
-}
-
-export fn parse_typedecl: TypeDeclNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_type_kw: Token = next_token(src, p)
-    p = tok_type_kw.next_pos
-
-    let tok_ident: Token = next_token(src, p)
-    p = tok_ident.next_pos
-    let struct_ident: str =  tok_ident.text
-
-    let tok_brace1 : Token = next_token(src, p)
-    p = tok_brace1.next_pos
-
-    let field_str: str = ""
-    while true {
-        let peek: Token = next_token(src, p)
-        if peek.kind == TokenKind.TokRBrace || peek.kind == TokenKind.TokEof {
-            p = peek.next_pos
-            break
-        }
-        let field_node: FieldNode = parse_field(src, p)
-        p = field_node.next
-        let field_code: str = gen_field(field_node)
-        field_str = "{field_str}{field_code}\n"
-    }
-    return TypeDeclNode(struct_ident, field_str, p)
-}
-
-export fn parse_enum: EnumNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_enum_kw: Token = next_token(src, p)
-    p = tok_enum_kw.next_pos
-
-    let tok_enum_ident: Token = next_token(src, p)
-    p = tok_enum_ident.next_pos
-    let enum_ident: str = tok_enum_ident.text
-
-    let tok_enum_lbrace: Token = next_token(src, p)
-    p = tok_enum_lbrace.next_pos
-
-    let variant_str: str = ""
-    while true {
-        let tok_peek: Token = next_token(src, p)
-        if tok_peek.kind == TokenKind.TokRBrace || tok_peek.kind == TokenKind.TokEof {
-            p = tok_peek.next_pos
-            break
-        }
-        let var_tok: Token = next_token(src, p)
-        p = var_tok.next_pos
-
-        let sep: Token = next_token(src, p)
-        if sep.kind == TokenKind.TokComma {
-            p = sep.next_pos
-        }
-
-        variant_str = "{variant_str}    {enum_ident}_{var_tok.text},\n"
-    }
-    return EnumNode(enum_ident, variant_str, p)
-}
-
-// Slice Declaration Parser: let arr: [i32] = [1, 2]
-export fn parse_slice_decl: SliceDeclNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_let: Token = next_token(src, p)
-    p = tok_let.next_pos
-
-    let tok_name: Token = next_token(src, p)
-    p = tok_name.next_pos
-
-    let tok_colon: Token = next_token(src, p)
-    p = tok_colon.next_pos
-
-    let tok_lbracket: Token = next_token(src, p)
-    p = tok_lbracket.next_pos
-
-    let tok_elem_type: Token = next_token(src, p)
-    p = tok_elem_type.next_pos
-    let elem_type_name: str = tok_elem_type.text
-
-    let tok_rbracket: Token = next_token(src, p)
-    p = tok_rbracket.next_pos
-
-    let tok_eq: Token = next_token(src, p)
-    p = tok_eq.next_pos
-
-    let elems_res: ParseResult = parse_primary(src, p)
-    p = elems_res.next_pos
-
-    return SliceDeclNode(tok_name.text, elem_type_name, elems_res.text, p)
-}
-
-// Central Statement Dispatcher: handles all leaf and compound statements recursively
-export fn parse_stmt: StmtResult(src: str, start: i32) {
+// First or last part of a for header, as a C expression: i = 0 or let i: i32 = 0
+export fn parse_for_part: ParseResult(g: GenCtx, start: i32) {
+    let src: str = g.src
     let tok: Token = next_token(src, start)
-    let p: i32 = start
-
+    let part: StmtResult = StmtResult("", start)
     if tok.kind == TokenKind.TokLet {
-        let p_peek: i32 = tok.next_pos
-        let tok_name: Token = next_token(src, p_peek)
-        let tok_after_name: Token = next_token(src, tok_name.next_pos)
-        if tok_after_name.kind == TokenKind.TokLBracket {
-            let n_arr: ArrayDeclNode = parse_array_decl(src, start)
-            return StmtResult(gen_array_decl(n_arr), n_arr.next)
+        part = parse_let(g, start)
+    } else {
+        part = parse_expr_stmt(g, start)
+    }
+    // Drop the indentation and the ';' of the statement
+    let stmt_code: str = part.code
+    let code: str = stmt_code.trim()
+    return ParseResult(code[0..len(code) - 1], part.next_pos)
+}
+
+// for item in list { }, or for init; cond; iter { } with optional parentheses
+export fn parse_for: StmtResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let tok_for: Token = next_token(src, start)
+    let p: i32 = tok_for.next_pos
+    let tok_first: Token = next_token(src, p)
+    let tok_second: Token = next_token(src, tok_first.next_pos)
+
+    if tok_first.kind == TokenKind.TokIdent && tok_second.kind == TokenKind.TokIn {
+        let coll: ParseResult = parse_expr(g, tok_second.next_pos)
+        let coll_text: str = coll.text
+        let mark: i32 = gen_mark(g, tok_first.pos)
+        if mark != 0 {
+            coll_text = gen_method(mark, coll_text, "keys", "")
         }
-        if tok_after_name.kind == TokenKind.TokColon {
-            let tok_after_colon: Token = next_token(src, tok_after_name.next_pos)
-            if tok_after_colon.kind == TokenKind.TokLBracket {
-                let p_chk: i32 = tok_after_colon.next_pos
-                let tok_elem_chk: Token = next_token(src, p_chk)
-                p_chk = tok_elem_chk.next_pos
-                let tok_rb_chk: Token = next_token(src, p_chk)
-                p_chk = tok_rb_chk.next_pos
-                let tok_eq_chk: Token = next_token(src, p_chk)
-                p_chk = tok_eq_chk.next_pos
-                let tok_val_chk: Token = next_token(src, p_chk)
-                if tok_val_chk.kind == TokenKind.TokLBracket {
-                    let n_slice: SliceDeclNode = parse_slice_decl(src, start)
-                    return StmtResult(gen_slice_decl(n_slice), n_slice.next)
-                }
+        let in_body: StmtResult = parse_block(g, coll.next_pos)
+        let in_node: ForinNode = ForinNode(tok_first.text, coll_text, in_body.code, in_body.next_pos)
+        return StmtResult(gen_for_in(in_node), in_body.next_pos)
+    }
+
+    let has_paren: bool = tok_first.kind == TokenKind.TokLParen
+    if has_paren {
+        p = tok_first.next_pos
+    }
+    let init: ParseResult = parse_for_part(g, p)
+    p = expect_tok(src, init.next_pos, TokenKind.TokSemicolon, "';'")
+    let cond: ParseResult = parse_expr(g, p)
+    p = expect_tok(src, cond.next_pos, TokenKind.TokSemicolon, "';'")
+    let iter: ParseResult = parse_for_part(g, p)
+    p = iter.next_pos
+    if has_paren {
+        p = expect_tok(src, p, TokenKind.TokRParen, "')'")
+    }
+    let body: StmtResult = parse_block(g, p)
+    let node: ForNode = ForNode(init.text, cond.text, iter.text, body.code, body.next_pos)
+    return StmtResult(gen_for(node), body.next_pos)
+}
+
+// loop <times> [step <step>] { }
+export fn parse_loop: StmtResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let tok_loop: Token = next_token(src, start)
+    let times: ParseResult = parse_expr(g, tok_loop.next_pos)
+    let p: i32 = times.next_pos
+    let step_text: str = "1"
+    let tok_step: Token = next_token(src, p)
+    if tok_step.kind == TokenKind.TokStep {
+        let step_res: ParseResult = parse_expr(g, tok_step.next_pos)
+        step_text = step_res.text
+        p = step_res.next_pos
+    }
+    let body: StmtResult = parse_block(g, p)
+    let node: LoopNode = LoopNode(times.text, step_text, body.code, body.next_pos)
+    return StmtResult(gen_loop(node), body.next_pos)
+}
+
+// match <value> { case 1 { } case _ { } }. default { } is another spelling of case _ { }.
+export fn parse_match: StmtResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let tok_match: Token = next_token(src, start)
+    let cond: ParseResult = parse_expr(g, tok_match.next_pos)
+    let p: i32 = expect_tok(src, cond.next_pos, TokenKind.TokLBrace, "'{'")
+    let cases: str = ""
+    while true {
+        let tok_case: Token = next_token(src, p)
+        if tok_case.kind == TokenKind.TokRBrace {
+            p = tok_case.next_pos
+            break
+        }
+        let is_default: bool = tok_case.kind == TokenKind.TokDefault
+        p = tok_case.next_pos
+        let target: str = ""
+        if !is_default {
+            p = expect_tok(src, tok_case.pos, TokenKind.TokCase, "'case' or '}'")
+            let tok_target: Token = next_token(src, p)
+            if tok_target.kind == TokenKind.TokDefault || tok_target.text == "_" {
+                is_default = true
+                p = tok_target.next_pos
+            } else {
+                let target_res: ParseResult = parse_expr(g, p)
+                target = target_res.text
+                p = target_res.next_pos
             }
         }
-        let n_let: LetNode = parse_let(src, start)
-        return StmtResult(gen_let(n_let), n_let.next)
+        let body: StmtResult = parse_block(g, p)
+        p = body.next_pos
+        let case_node: CaseNode = CaseNode(target, body.code, is_default, p)
+        let case_code: str = gen_case(case_node)
+        cases = "{cases}{case_code}"
     }
-    if tok.kind == TokenKind.TokAppend || (tok.kind == TokenKind.TokIdent && tok.text == "append") {
-        let p_app: i32 = tok.next_pos
-        let tok_lp: Token = next_token(src, p_app)
-        p_app = tok_lp.next_pos
+    let node: MatchNode = MatchNode(cond.text, cases, p)
+    return StmtResult(gen_match(node), p)
+}
 
-        let tok_arr: Token = next_token(src, p_app)
-        p_app = tok_arr.next_pos
-
-        let tok_comma: Token = next_token(src, p_app)
-        p_app = tok_comma.next_pos
-
-        let val_app_res: ParseResult = parse_ternary(src, p_app)
-        p_app = val_app_res.next_pos
-
-        let tok_rp: Token = next_token(src, p_app)
-        p_app = tok_rp.next_pos
-
-        let n_app: AppendNode = AppendNode(tok_arr.text, val_app_res.text, p_app)
-        return StmtResult(gen_append(n_app), p_app)
-    }
-    if tok.kind == TokenKind.TokIdent {
-        let p_after: i32 = tok.next_pos
-        let tok_ident_peek: Token = next_token(src, p_after)
-        if tok_ident_peek.kind == TokenKind.TokLBracket {
-            let n_idx: IndexAssignNode = parse_index_assign(src, start)
-            return StmtResult(gen_index_assign_slice(src, n_idx), n_idx.next)
-        }
-        if tok_ident_peek.kind == TokenKind.TokLParen {
-            let n_call: CallNode = parse_call(src, start)
-            return StmtResult(gen_call(n_call), n_call.next)
-        }
-        if tok_ident_peek.kind == TokenKind.TokDot {
-            let p_dot: i32 = tok_ident_peek.next_pos
-            let member_tok: Token = next_token(src, p_dot)
-            let p_member: i32 = member_tok.next_pos
-            let tok_after_mem: Token = next_token(src, p_member)
-            if tok_after_mem.kind == TokenKind.TokAssign {
-                let p_val: i32 = tok_after_mem.next_pos
-                let dot_val_res: ParseResult = parse_ternary(src, p_val)
-                let code_assign: str = "    {tok.text}.{member_tok.text} = {dot_val_res.text};"
-                return StmtResult(code_assign, dot_val_res.next_pos)
-            }
-            if tok_after_mem.kind == TokenKind.TokLParen {
-                let call_primary: ParseResult = parse_primary(src, start)
-                let code_call: str = "    {call_primary.text};"
-                return StmtResult(code_call, call_primary.next_pos)
-            }
-        }
-        let n_assign: AssignNode = parse_assign(src, start)
-        return StmtResult(gen_assign(n_assign), n_assign.next)
-    }
-    if tok.kind == TokenKind.TokOnscreen {
-        let n_print: PrintNode = parse_onscreen(src, start)
-        return StmtResult(gen_print(n_print), n_print.next)
-    }
-    if tok.kind == TokenKind.TokReturn {
-        let n_ret: ReturnNode = parse_return(src, start)
-        return StmtResult(gen_return(n_ret), n_ret.next)
-    }
-    if tok.kind == TokenKind.TokBreak {
-        let n_break: BreakNode = parse_break(src, start)
-        return StmtResult(gen_break(n_break), n_break.next)
-    }
-    if tok.kind == TokenKind.TokContinue {
-        let n_continue: ContinueNode = parse_continue(src, start)
-        return StmtResult(gen_continue(n_continue), n_continue.next)
+// Any statement. The result always ends after start: what is not a statement
+// stops the compiler.
+export fn parse_stmt: StmtResult(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let tok: Token = next_token(src, start)
+    if tok.kind == TokenKind.TokLet {
+        return parse_let(g, start)
     }
     if tok.kind == TokenKind.TokConst {
-        let n_const: ConstNode = parse_const(src, start)
-        return StmtResult(gen_const(n_const), n_const.next)
+        return parse_const(g, start)
+    }
+    if tok.kind == TokenKind.TokAppend {
+        return parse_append(g, start)
+    }
+    if tok.kind == TokenKind.TokOnscreen {
+        let shown: ParseResult = parse_ternary(g, tok.next_pos)
+        let n_print: PrintNode = PrintNode(shown.text, "", shown.next_pos)
+        return StmtResult(gen_print(n_print), shown.next_pos)
+    }
+    if tok.kind == TokenKind.TokReturn {
+        return parse_return(g, start)
+    }
+    if tok.kind == TokenKind.TokBreak {
+        let n_break: BreakNode = BreakNode(tok.next_pos)
+        return StmtResult(gen_break(n_break), tok.next_pos)
+    }
+    if tok.kind == TokenKind.TokContinue {
+        let n_continue: ContinueNode = ContinueNode(tok.next_pos)
+        return StmtResult(gen_continue(n_continue), tok.next_pos)
     }
     if tok.kind == TokenKind.TokType {
         let n_type: TypeDeclNode = parse_typedecl(src, start)
-        return StmtResult(gen_typedecl(n_type), n_type.next)
+        let block_head: str = gen_type_head(n_type.ident)
+        let block_type: str = gen_typedecl(n_type)
+        return StmtResult("{block_head}{block_type}", n_type.next)
     }
     if tok.kind == TokenKind.TokEnum {
         let n_enum: EnumNode = parse_enum(src, start)
         return StmtResult(gen_enum(n_enum), n_enum.next)
     }
-
-    // Loop statement: while <cond> { <body> }
     if tok.kind == TokenKind.TokWhile {
-        p = tok.next_pos
-        let con_res: ParseResult = parse_expr(src, p)
-        p = con_res.next_pos
-
-        let tok_while_lbrace: Token = next_token(src, p)
-        p = tok_while_lbrace.next_pos
-        let while_body: str = ""
-        while true {
-            let tok_while_peek: Token = next_token(src, p)
-            if tok_while_peek.kind == TokenKind.TokRBrace || tok_while_peek.kind == TokenKind.TokEof {
-                p = tok_while_peek.next_pos
-                break
-            }
-            let stmt: StmtResult = parse_stmt(src, p)
-            if stmt.next_pos <= p {
-                break
-            }
-            p = stmt.next_pos
-            while_body = "{while_body}    {stmt.code}\n"
-        }
-        let n_while: WhileNode = WhileNode(con_res.text, while_body, p)
-        return StmtResult(gen_while(n_while), p)
+        let while_cond: ParseResult = parse_expr(g, tok.next_pos)
+        let while_body: StmtResult = parse_block(g, while_cond.next_pos)
+        let n_while: WhileNode = WhileNode(while_cond.text, while_body.code, while_body.next_pos)
+        return StmtResult(gen_while(n_while), while_body.next_pos)
     }
-
-    // Conditional statement: if <cond> { <body> } [else { <else_body> }]
     if tok.kind == TokenKind.TokIf {
-        p = tok.next_pos
-        let cond_res: ParseResult = parse_expr(src, p)
-        p = cond_res.next_pos
-
-        let tok_if_lbrace: Token = next_token(src, p)
-        p = tok_if_lbrace.next_pos
-
-        let if_body: str = ""
-        while true {
-            let tok_if_peek: Token = next_token(src, p)
-            if tok_if_peek.kind == TokenKind.TokRBrace || tok_if_peek.kind == TokenKind.TokEof {
-                p = tok_if_peek.next_pos
-                break
-            }
-            let stmt2: StmtResult = parse_stmt(src, p)
-            if stmt2.next_pos <= p {
-                break
-            }
-            p = stmt2.next_pos
-            if_body = "{if_body}    {stmt2.code}\n"
-        }
-
-        let else_body: str = ""
-        let tok_else: Token = next_token(src, p)
-        if tok_else.kind == TokenKind.TokElse {
-            p = tok_else.next_pos
-            let peek_after_else: Token = next_token(src, p)
-            if peek_after_else.kind == TokenKind.TokIf {
-                let stmt_elif: StmtResult = parse_stmt(src, p)
-                p = stmt_elif.next_pos
-                else_body = "    {stmt_elif.code}\n"
-            }
-            if peek_after_else.kind != TokenKind.TokIf {
-                let tok_else_lbrace: Token = peek_after_else
-                p = tok_else_lbrace.next_pos
-                while true {
-                    let tok_else_peek: Token = next_token(src, p)
-                    if tok_else_peek.kind == TokenKind.TokRBrace || tok_else_peek.kind == TokenKind.TokEof {
-                        p = tok_else_peek.next_pos
-                        break
-                    }
-                    let stmt3: StmtResult = parse_stmt(src, p)
-                    if stmt3.next_pos <= p {
-                        break
-                    }
-                    p = stmt3.next_pos
-                    else_body = "{else_body}    {stmt3.code}\n"
-                }
-            }
-        }
-
-        let n_if: IfNode = IfNode(cond_res.text, if_body, else_body, p)
-        return StmtResult(gen_if(n_if), p)
+        return parse_if(g, start)
     }
-
-    // For Loops: both 'for item in collection' and C-style 'for (init; cond; iter)'
     if tok.kind == TokenKind.TokFor {
-        p = tok.next_pos
-
-        let tok_first: Token = next_token(src, p)
-        let tok_second: Token = next_token(src, tok_first.next_pos)
-
-        // 1. Check for collection loop: for item in collection { ... }
-        if tok_first.kind == TokenKind.TokIdent && tok_second.kind == TokenKind.TokIn {
-            let ident_name: str = tok_first.text
-            p = tok_second.next_pos
-
-            let col: ParseResult = parse_expr(src, p)
-            p = col.next_pos
-            let col_str: str = col.text
-
-            let tok_lbrace_forin: Token = next_token(src, p)
-            p = tok_lbrace_forin.next_pos
-
-            let body_str: str = ""
-            while true {
-                let tok_peek_forin: Token = next_token(src, p)
-                if tok_peek_forin.kind == TokenKind.TokRBrace || tok_peek_forin.kind == TokenKind.TokEof {
-                    p = tok_peek_forin.next_pos
-                    break
-                }
-                let stmt_forin: StmtResult = parse_stmt(src, p)
-                if stmt_forin.next_pos <= p {
-                    break
-                }
-                p = stmt_forin.next_pos
-                body_str = "{body_str}    {stmt_forin.code}\n"
-            }
-
-            let n_forin: ForinNode = ForinNode(ident_name, col_str, body_str, p)
-            return StmtResult(gen_for_in(n_forin), p)
-        }
-
-        // 2. C-style loop: for [( ] init; cond; iter [) ] { ... }
-        // Each section is collected token-by-token so full expressions work.
-
-        // Skip optional opening '('
-        if tok_first.kind == TokenKind.TokLParen {
-            p = tok_first.next_pos
-        }
-
-        // Collect init expression up to the first ';'
-        let init_res: ParseResult = parse_for_init(src, p)
-        p = init_res.next_pos
-        let init_str: str = init_res.text
-
-        // Collect condition expression up to the second ';'
-        let cond_res2: ParseResult = collect_until_semi(src, p)
-        p = cond_res2.next_pos
-        let cond_str: str = cond_res2.text
-
-        // Collect iterator expression up to ')' or '{'
-        let iter_res: ParseResult = collect_until_brace(src, p)
-        p = iter_res.next_pos
-        let iter_str: str = iter_res.text
-
-        // Skip closing ')' if the loop was written with parentheses
-        let tok_maybe_rp: Token = next_token(src, p)
-        if tok_maybe_rp.kind == TokenKind.TokRParen {
-            p = tok_maybe_rp.next_pos
-        }
-
-        // Consume the opening '{'
-        let tok_lbrace_forc: Token = next_token(src, p)
-        p = tok_lbrace_forc.next_pos
-
-        let for_body: str = ""
-        while true {
-            let tok_for_peek: Token = next_token(src, p)
-            if tok_for_peek.kind == TokenKind.TokRBrace || tok_for_peek.kind == TokenKind.TokEof {
-                p = tok_for_peek.next_pos
-                break
-            }
-            let stmt_forc: StmtResult = parse_stmt(src, p)
-            if stmt_forc.next_pos <= p {
-                break
-            }
-            p = stmt_forc.next_pos
-            for_body = "{for_body}    {stmt_forc.code}\n"
-        }
-
-        let n_for_c: ForNode = ForNode(init_str, cond_str, iter_str, for_body, p)
-        return StmtResult(gen_for(n_for_c), p)
+        return parse_for(g, start)
     }
-
-    // Counted Loop: loop <times> [step <step>] { <body> }
     if tok.kind == TokenKind.TokLoop {
-        p = tok.next_pos
-
-        let times: ParseResult = parse_expr(src, p)
-        p = times.next_pos
-        let times_str: str = times.text
-
-        let tok_next: Token = next_token(src, p)
-        let step_str: str = "1"
-
-        if tok_next.kind == TokenKind.TokStep {
-            p = tok_next.next_pos
-            let step_res: ParseResult = parse_expr(src, p)
-            p = step_res.next_pos
-            step_str = step_res.text
-        }
-
-        let tok_lbrace_loop: Token = next_token(src, p)
-        p = tok_lbrace_loop.next_pos
-
-        let loop_body: str = ""
-        while true {
-            let tok_peek_loop: Token = next_token(src, p)
-            if tok_peek_loop.kind == TokenKind.TokRBrace || tok_peek_loop.kind == TokenKind.TokEof {
-                p = tok_peek_loop.next_pos
-                break
-            }
-            let stmt_loop: StmtResult = parse_stmt(src, p)
-            if stmt_loop.next_pos <= p {
-                break
-            }
-            p = stmt_loop.next_pos
-            loop_body = "{loop_body}    {stmt_loop.code}\n"
-        }
-
-        let n_loop: LoopNode = LoopNode(times_str, step_str, loop_body, p)
-        return StmtResult(gen_loop(n_loop), p)
+        return parse_loop(g, start)
     }
-
-    // Pattern Matching: match <cond> { case ... default ... }
     if tok.kind == TokenKind.TokMatch {
-        p = tok.next_pos
-
-        let match_cond_res: ParseResult = parse_expr(src, p)
-        p = match_cond_res.next_pos
-
-        let tok_match_lbrace: Token = next_token(src, p)
-        p = tok_match_lbrace.next_pos
-
-        let all_cases: str = ""
-        while true {
-            let tok_case_peek: Token = next_token(src, p)
-            if tok_case_peek.kind == TokenKind.TokRBrace || tok_case_peek.kind == TokenKind.TokEof {
-                p = tok_case_peek.next_pos
-                break
-            }
-
-            // Case branch: case <val> { <body> }
-            if tok_case_peek.kind == TokenKind.TokCase {
-                p = tok_case_peek.next_pos
-
-                let val_res: ParseResult = parse_expr(src, p)
-                p = val_res.next_pos
-
-                let tok_c_lbrace: Token = next_token(src, p)
-                p = tok_c_lbrace.next_pos
-
-                let case_body: str = ""
-                while true {
-                    let tok_b_peek: Token = next_token(src, p)
-                    if tok_b_peek.kind == TokenKind.TokRBrace || tok_b_peek.kind == TokenKind.TokEof {
-                        p = tok_b_peek.next_pos
-                        break
-                    }
-                    let stmt_case: StmtResult = parse_stmt(src, p)
-                    if stmt_case.next_pos <= p { break }
-                    p = stmt_case.next_pos
-                    case_body = "{case_body}        {stmt_case.code}\n"
-                }
-
-                let n_case: CaseNode = CaseNode(val_res.text, case_body, false, p)
-                let c_code: str = gen_case(n_case)
-                all_cases = "{all_cases}{c_code}"
-            }
-
-            // Default branch: default { <body> }
-            if tok_case_peek.kind == TokenKind.TokDefault {
-                p = tok_case_peek.next_pos
-
-                let tok_d_lbrace: Token = next_token(src, p)
-                p = tok_d_lbrace.next_pos
-
-                let def_body: str = ""
-                while true {
-                    let tok_d_peek: Token = next_token(src, p)
-                    if tok_d_peek.kind == TokenKind.TokRBrace || tok_d_peek.kind == TokenKind.TokEof {
-                        p = tok_d_peek.next_pos
-                        break
-                    }
-                    let stmt_def: StmtResult = parse_stmt(src, p)
-                    if stmt_def.next_pos <= p { break }
-                    p = stmt_def.next_pos
-                    def_body = "{def_body}        {stmt_def.code}\n"
-                }
-
-                let n_def: CaseNode = CaseNode("", def_body, true, p)
-                let d_code: str = gen_case(n_def)
-                all_cases = "{all_cases}{d_code}"
-            }
-        }
-
-        let n_match: MatchNode = MatchNode(match_cond_res.text, all_cases, p)
-        return StmtResult(gen_match(n_match), p)
+        return parse_match(g, start)
     }
-
-    return StmtResult("", start)
+    if !starts_value(tok.kind) {
+        let found: str = token_name(tok)
+        stop_at(src, tok.pos, "expected a statement, found {found}")
+    }
+    return parse_expr_stmt(g, start)
 }
 
-// Procedure Parser: proc <name>: <ret_type>(<params>) { <body> }
-export fn parse_proc: ProcNode(src: str, start: i32) {
-    let p: i32 = start
-    let tok_proc: Token = next_token(src, p)
-    p = tok_proc.next_pos
-
-    let tok_name: Token = next_token(src, p)
-    p = tok_name.next_pos
-
-    let tok_colon: Token = next_token(src, p)
-    p = tok_colon.next_pos
-
-    let tok_ret: Token = next_token(src, p)
-    p = tok_ret.next_pos
-
-    let ret_type_name: str = tok_ret.text
-    if tok_ret.kind == TokenKind.TokLBracket {
-        let ret_elem: Token = next_token(src, p)
-        p = ret_elem.next_pos
-        let ret_rb: Token = next_token(src, p)
-        p = ret_rb.next_pos
-        ret_type_name = "stkt_slice_{ret_elem.text}"
-    }
-
-    let tok_lparen: Token = next_token(src, p)
-    p = tok_lparen.next_pos
-
-    let params_str: str = ""
-    let has_param: bool = false
-    let tok_first: Token = next_token(src, p)
-    if tok_first.kind != TokenKind.TokRParen {
-        while true {
-            let p_name: Token = next_token(src, p)
-            p = p_name.next_pos
-
-            let p_colon: Token = next_token(src, p)
-            p = p_colon.next_pos
-
-            let p_type: Token = next_token(src, p)
-            p = p_type.next_pos
-
-            let c_type: str = ""
-            if p_type.kind == TokenKind.TokLBracket {
-                let elem_tok: Token = next_token(src, p)
-                p = elem_tok.next_pos
-                let rb_tok: Token = next_token(src, p)
-                p = rb_tok.next_pos
-                c_type = "stkt_slice_{elem_tok.text}"
-            }
-            if p_type.kind != TokenKind.TokLBracket {
-                c_type = to_c_type(p_type.text)
-            }
-
-            if has_param {
-                params_str = "{params_str}, {c_type} {p_name.text}"
-            }
-            if !has_param {
-                params_str = "{c_type} {p_name.text}"
-                has_param = true
-            }
-
-            let sep: Token = next_token(src, p)
-            p = sep.next_pos
-            if sep.kind == TokenKind.TokRParen {
-                break
-            }
-        }
-    }
-    if tok_first.kind == TokenKind.TokRParen {
-        p = tok_first.next_pos
-    }
-
-    let tok_lbrace: Token = next_token(src, p)
-    p = tok_lbrace.next_pos
-
-    let body_str: str = ""
-    while true {
-        let tok_peek: Token = next_token(src, p)
-        if tok_peek.kind == TokenKind.TokRBrace || tok_peek.kind == TokenKind.TokEof {
-            p = tok_peek.next_pos
-            break
-        }
-        let stmt: StmtResult = parse_stmt(src, p)
-        if stmt.next_pos <= p {
-            break
-        }
-        p = stmt.next_pos
-        body_str = "{body_str}    {stmt.code}\n"
-    }
-
-    return ProcNode(tok_name.text, ret_type_name, params_str, body_str, p)
+// Function: fn <name>: <ret_type>(<params>) { <body> }
+export fn parse_proc: ProcNode(g: GenCtx, start: i32) {
+    let src: str = g.src
+    let tok_proc: Token = next_token(src, start)
+    let tok_name: Token = next_token(src, tok_proc.next_pos)
+    let p: i32 = expect_tok(src, tok_proc.next_pos, TokenKind.TokIdent, "a name")
+    p = expect_tok(src, p, TokenKind.TokColon, "':' and the result type")
+    let ret_type: ParseResult = parse_type(src, p)
+    let params: ParseResult = parse_params(src, ret_type.next_pos)
+    let body: StmtResult = parse_block(g, params.next_pos)
+    return ProcNode(tok_name.text, ret_type.text, params.text, body.code, body.next_pos)
 }
 
-// FIX 2: extract_lambdas — lambda body now parsed with parse_stmt instead of
-// raw token concatenation, so let/if/while/return inside lambdas emit correct C code.
-export fn extract_lambdas: str(src: str) {
+// Definitions of all lambdas in src
+export fn extract_lambdas: str(g: GenCtx) {
+    let src: str = g.src
     let p: i32 = 0
     let out: str = ""
     while true {
@@ -1983,82 +1246,33 @@ export fn extract_lambdas: str(src: str) {
             break
         }
         if tok.kind == TokenKind.TokLambda {
-            p = tok.next_pos
-            let tok_col: Token = next_token(src, p)
-            p = tok_col.next_pos
-            let ret_t: Token = next_token(src, p)
-            p = ret_t.next_pos
-
-            let tok_lp: Token = next_token(src, p)
-            p = tok_lp.next_pos
-
-            let params_str: str = ""
-            let has_param: bool = false
-            let tok_first_param: Token = next_token(src, p)
-            if tok_first_param.kind != TokenKind.TokRParen {
-                while true {
-                    let p_name: Token = next_token(src, p)
-                    p = p_name.next_pos
-                    let p_col: Token = next_token(src, p)
-                    p = p_col.next_pos
-                    let p_type: Token = next_token(src, p)
-                    p = p_type.next_pos
-                    let c_type: str = to_c_type(p_type.text)
-                    if has_param {
-                        params_str = "{params_str}, {c_type} {p_name.text}"
-                    }
-                    if !has_param {
-                        params_str = "{c_type} {p_name.text}"
-                        has_param = true
-                    }
-                    let sep: Token = next_token(src, p)
-                    p = sep.next_pos
-                    if sep.kind == TokenKind.TokRParen {
-                        break
-                    }
-                }
-            }
-            if tok_first_param.kind == TokenKind.TokRParen {
-                p = tok_first_param.next_pos
-            }
-
-            let tok_lb: Token = next_token(src, p)
-            p = tok_lb.next_pos
-
-            // FIX: use parse_stmt for each statement in the lambda body
-            let body_str: str = ""
-            while true {
-                let peek: Token = next_token(src, p)
-                if peek.kind == TokenKind.TokRBrace || peek.kind == TokenKind.TokEof {
-                    p = peek.next_pos
-                    break
-                }
-                let lam_stmt: StmtResult = parse_stmt(src, p)
-                if lam_stmt.next_pos <= p {
-                    break
-                }
-                p = lam_stmt.next_pos
-                body_str = "{body_str}    {lam_stmt.code}\n"
-            }
-
+            let start: i32 = expect_tok(src, tok.next_pos, TokenKind.TokColon, "':'")
+            let ret_type: ParseResult = parse_type(src, start)
+            let params: ParseResult = parse_params(src, ret_type.next_pos)
+            let body: StmtResult = parse_block(g, params.next_pos)
             let lam_pos: i32 = tok.next_pos
             let l_id: str = "{lam_pos}"
-            let node_lam: LambdaNode = LambdaNode(l_id, ret_t.text, params_str, body_str, p)
+            let node_lam: LambdaNode = LambdaNode(l_id, ret_type.text, params.text, body.code, body.next_pos)
             let def_code: str = gen_lambda(node_lam)
             out = "{out}{def_code}\n"
         }
-        if tok.kind != TokenKind.TokLambda {
-            p = tok.next_pos
-        }
+        p = tok.next_pos
     }
     return out
 }
 
-export fn parse_program_defs: ProgramParts(src: str, alias: str, synced_files: [str]) {
+// Tells the C code that follows which file it came from, for runtime errors
+export fn gen_file_line: str(path: str) {
+    return "#undef STKT_FILE\n#define STKT_FILE \"" + path + "\"\n"
+}
+
+export fn parse_program_defs: ProgramParts(g: GenCtx, alias: str, synced_files: [str], files: [str], starts: [i32]) {
+    let src: str = g.src
+    let heads: str = ""
     let p: i32 = 0
     let types: str = ""
     let decls: str = ""
-    let procs: str = extract_lambdas(src)
+    let procs: str = extract_lambdas(g)
     let sub_procs: str = ""
     // Functions of an aliased module are emitted as alias_name, while its bodies
     // call them by their plain names: map one to the other around its code only.
@@ -2082,12 +1296,14 @@ export fn parse_program_defs: ProgramParts(src: str, alias: str, synced_files: [
             p = n_type.next
             let type_c: str = gen_typedecl(n_type)
             types = "{types}{type_c}\n"
+            let head_c: str = gen_type_head(n_type.ident)
+            heads = "{heads}{head_c}"
         }
         if tok.kind == TokenKind.TokEnum {
             let n_enum: EnumNode = parse_enum(src, p)
             p = n_enum.next
             let enum_c: str = gen_enum(n_enum)
-            types = "{types}{enum_c}\n"
+            heads = "{heads}{enum_c}"
         }
         if tok.kind == TokenKind.TokSync {
             let n_sync: SyncNode = parse_sync(src, p)
@@ -2098,7 +1314,8 @@ export fn parse_program_defs: ProgramParts(src: str, alias: str, synced_files: [
                 append(synced_files, sync_key)
                 let mod_code: str = read_module(mod_file)
                 if len(mod_code) > 0 {
-                    let sub: ProgramParts = parse_program_defs(mod_code, n_sync.alias, synced_files)
+                    let sub: ProgramParts = parse_program_defs(gen_file(mod_code, mod_file, files, starts, g.marks), n_sync.alias, synced_files, files, starts)
+                    heads = "{heads}{sub.heads}"
                     types = "{types}{sub.types}\n"
                     decls = "{decls}{sub.decls}\n"
                     sub_procs = "{sub_procs}{sub.procs}\n"
@@ -2106,7 +1323,7 @@ export fn parse_program_defs: ProgramParts(src: str, alias: str, synced_files: [
             }
         }
         if tok.kind == TokenKind.TokProc {
-            let n_proc: ProcNode = parse_proc(src, p)
+            let n_proc: ProcNode = parse_proc(g, p)
             p = n_proc.next
             let c_ret: str = to_c_type(n_proc.ret_type)
             if len(alias) > 0 {
@@ -2123,19 +1340,30 @@ export fn parse_program_defs: ProgramParts(src: str, alias: str, synced_files: [
             }
         }
         if tok.kind != TokenKind.TokType && tok.kind != TokenKind.TokEnum && tok.kind != TokenKind.TokProc && tok.kind != TokenKind.TokSync {
-            let stmt: StmtResult = parse_stmt(src, p)
-            if stmt.next_pos <= p {
-                break
-            }
+            let stmt: StmtResult = parse_stmt(g, p)
             p = stmt.next_pos
         }
     }
-    return ProgramParts(types, decls, "{sub_procs}{defines}{procs}{undefs}")
+    let file_line: str = gen_file_line(g.path)
+    return ProgramParts(heads, types, decls, "{sub_procs}{file_line}{defines}{procs}{undefs}")
 }
 
-export fn parse_program: str(src: str) {
+// The context of a file. files and starts come from the checker.
+export fn gen_file: GenCtx(src: str, path: str, files: [str], starts: [i32], marks: [i32]) {
+    let i: i32 = 0
+    while i < len(files) - 1 && files[i] != path {
+        i = i + 1
+    }
+    return GenCtx(src, path, starts[i], marks)
+}
+
+export fn parse_program: str(src: str, path: str, files: [str], starts: [i32], marks: [i32]) {
+    let g: GenCtx = gen_file(src, path, files, starts, marks)
+    let heads: str = ""
     let p: i32 = 0
-    let procs_str: str = extract_lambdas(src)
+    let file_line: str = gen_file_line(path)
+    let lambdas: str = extract_lambdas(g)
+    let procs_str: str = file_line + lambdas
     let decls_str: str = ""
     let main_str: str = ""
     let types_str: str = ""
@@ -2154,7 +1382,7 @@ export fn parse_program: str(src: str) {
             }
         }
         if tok.kind == TokenKind.TokProc {
-            let n_proc: ProcNode = parse_proc(src, p)
+            let n_proc: ProcNode = parse_proc(g, p)
             p = n_proc.next
             let proc_c: str = gen_proc(n_proc)
             procs_str = "{procs_str}{proc_c}\n"
@@ -2166,12 +1394,14 @@ export fn parse_program: str(src: str) {
             p = n_type.next
             let type_c: str = gen_typedecl(n_type)
             types_str = "{types_str}{type_c}\n"
+            let head_c: str = gen_type_head(n_type.ident)
+            heads = "{heads}{head_c}"
         }
         if tok.kind == TokenKind.TokEnum {
             let n_enum: EnumNode = parse_enum(src, p)
             p = n_enum.next
             let enum_c: str = gen_enum(n_enum)
-            types_str = "{types_str}{enum_c}\n"
+            heads = "{heads}{enum_c}"
         }
         if tok.kind == TokenKind.TokSync {
             let n_sync: SyncNode = parse_sync(src, p)
@@ -2184,23 +1414,21 @@ export fn parse_program: str(src: str) {
 
                 let mod_code: str = read_module(mod_file)
                 if len(mod_code) > 0 {
-                    let sub: ProgramParts = parse_program_defs(mod_code, n_sync.alias, synced_files)
+                    let sub: ProgramParts = parse_program_defs(gen_file(mod_code, mod_file, files, starts, g.marks), n_sync.alias, synced_files, files, starts)
+                    heads = "{heads}{sub.heads}"
                     types_str = "{types_str}{sub.types}\n"
                     decls_str = "{decls_str}{sub.decls}\n"
-                    procs_str = "{procs_str}{sub.procs}\n"
+                    procs_str = "{procs_str}{sub.procs}\n{file_line}"
                 }
             }
         }
         if tok.kind != TokenKind.TokProc && tok.kind != TokenKind.TokType && tok.kind != TokenKind.TokEnum && tok.kind != TokenKind.TokSync {
-            let stmt: StmtResult = parse_stmt(src, p)
-            if stmt.next_pos <= p {
-                break
-            }
+            let stmt: StmtResult = parse_stmt(g, p)
             p = stmt.next_pos
             main_str = "{main_str}{stmt.code}\n"
         }
     }
-    let full_defs: str = "{types_str}\n{decls_str}\n{procs_str}"
+    let full_defs: str = "{heads}{types_str}\n{decls_str}\n{procs_str}"
     let net_runtime: str = ""
     let k: i32 = 0
     while k < len(synced_files) {

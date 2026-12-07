@@ -1,0 +1,214 @@
+// ==========================================
+// Stkt Self-Hosted Compiler: Syntax tree (tree.stkt)
+// ==========================================
+//
+// The tree lives in two flat lists. A node is known by its number; 0 is "none".
+// In nodes every node has five numbers: the children a, b and c, the next node
+// of the same list (statements, arguments, ...) and its position in the source.
+// In texts every node has two strings: its kind and its text.
+//
+//   kind       text        a            b            c
+//   program                statements
+//   export     [name]      fn/type/enum
+//   fn         name        params       result type  block
+//   param      name        type
+//   type       type
+//   struct     name        fields
+//   field      name        type
+//   enum       name        variants
+//   variant    name
+//   incl       path        alias
+//   alias      name
+//   block                  statements
+//   let const  name        type or 0    value or 0
+//   array      name        element type size         value or 0
+//   assign                 target       value
+//   expr                   value
+//   append                 list         value
+//   onscreen               value
+//   return                 value or 0
+//   break continue
+//   while                  condition    block
+//   if                     condition    block        else: block, if or 0
+//   for                    first part   condition    block
+//                          (the last part is the next node of the condition)
+//   forin      name        list         block
+//   loop                   times        step or 0    block
+//   match                  value        cases
+//   case                   value or 0   block
+//
+//   int float str char bool   as written
+//   interp     as written  values
+//   name       name
+//   call       function    arguments
+//   member     name        value
+//   method     name        value        arguments
+//   index                  value        index
+//   range                  value        from         to
+//   isok or                value        message or fallback
+//   unary      operator    value
+//   binary     operator    left         right
+//   ternary                condition    if true      if false
+//   cast                   type         value
+//   list                   elements
+//   map
+//   lambda                 params       result type  block
+//   len pop                value
+//   scan                   type         prompt or 0
+
+// Everything the builder and the checker share. src and path belong to the file
+// being worked on; the lists are the same for all files.
+type CheckCtx {
+    src: str,
+    path: str,
+    nodes: [i32],
+    texts: [str],
+    errs: [str],
+    // See the state_ functions
+    state: [i32],
+    // Functions, types, enums and module aliases: name, type, and in def_info
+    // the kind, first member, number of members and file
+    def_names: [str],
+    def_types: [str],
+    def_info: [i32],
+    // Parameters, fields and variants of the definitions
+    mem_names: [str],
+    mem_types: [str],
+    // Variables in scope, innermost last. var_info: 0 plain, 1 const
+    var_names: [str],
+    var_types: [str],
+    var_info: [i32],
+    // Files of the program
+    mod_paths: [str],
+    mod_srcs: [str],
+    mod_aliases: [str],
+    mod_roots: [i32],
+    // For the code generator: a number for every position of every file, see the
+    // mark_ functions. mod_starts says where a file begins.
+    mod_starts: [i32],
+    marks: [i32]
+}
+
+export fn tree_get: i32(xs: [i32], i: i32) {
+    return xs[i]
+}
+
+export fn tree_set: void(xs: [i32], i: i32, v: i32) {
+    xs[i] = v
+}
+
+export fn tree_str: str(xs: [str], i: i32) {
+    return xs[i]
+}
+
+export fn tree_push: void(xs: [i32], v: i32) {
+    append(xs, v)
+}
+
+export fn tree_push_str: void(xs: [str], v: str) {
+    append(xs, v)
+}
+
+export fn tree_size: i32(xs: [i32]) {
+    return len(xs)
+}
+
+export fn tree_count: i32(xs: [str]) {
+    return len(xs)
+}
+
+// Shortens a list to n elements
+export fn tree_cut: void(xs: [i32], n: i32) {
+    while len(xs) > n {
+        let dropped: i32 = pop(xs)
+    }
+}
+
+export fn tree_cut_str: void(xs: [str], n: i32) {
+    while len(xs) > n {
+        let dropped_str: str = pop(xs)
+    }
+}
+
+// Numbers in state
+export fn state_pos: i32() { return 0 }
+export fn state_failed: i32() { return 1 }
+export fn state_loops: i32() { return 2 }
+// First variable the current function can see, and the first of the current block
+export fn state_floor: i32() { return 3 }
+export fn state_block: i32() { return 4 }
+export fn state_file: i32() { return 5 }
+// 1 when the names of the program are not complete, so that checking them is no use
+export fn state_stop: i32() { return 6 }
+// How many blocks and functions are around the current statement
+export fn state_depth: i32() { return 7 }
+
+export fn tree_new: i32(cx: CheckCtx, kind: str, pos: i32, text: str) {
+    let id: i32 = tree_count(cx.texts) / 2
+    tree_push(cx.nodes, 0)
+    tree_push(cx.nodes, 0)
+    tree_push(cx.nodes, 0)
+    tree_push(cx.nodes, 0)
+    tree_push(cx.nodes, pos)
+    tree_push_str(cx.texts, kind)
+    tree_push_str(cx.texts, text)
+    return id
+}
+
+export fn tree_kind: str(cx: CheckCtx, id: i32) {
+    return tree_str(cx.texts, id * 2)
+}
+
+export fn tree_text: str(cx: CheckCtx, id: i32) {
+    return tree_str(cx.texts, id * 2 + 1)
+}
+
+export fn tree_a: i32(cx: CheckCtx, id: i32) {
+    return tree_get(cx.nodes, id * 5)
+}
+
+export fn tree_b: i32(cx: CheckCtx, id: i32) {
+    return tree_get(cx.nodes, id * 5 + 1)
+}
+
+export fn tree_c: i32(cx: CheckCtx, id: i32) {
+    return tree_get(cx.nodes, id * 5 + 2)
+}
+
+export fn tree_next: i32(cx: CheckCtx, id: i32) {
+    return tree_get(cx.nodes, id * 5 + 3)
+}
+
+export fn tree_pos: i32(cx: CheckCtx, id: i32) {
+    return tree_get(cx.nodes, id * 5 + 4)
+}
+
+export fn tree_set_next: void(cx: CheckCtx, id: i32, next: i32) {
+    tree_set(cx.nodes, id * 5 + 3, next)
+}
+
+export fn tree_set_text: void(cx: CheckCtx, id: i32, text: str) {
+    let texts_at: i32 = id * 2 + 1
+    tree_set_str(cx.texts, texts_at, text)
+}
+
+export fn tree_set_str: void(xs: [str], i: i32, v: str) {
+    xs[i] = v
+}
+
+// Sets the children and returns the node
+export fn tree_link: i32(cx: CheckCtx, id: i32, a: i32, b: i32, c: i32) {
+    tree_set(cx.nodes, id * 5, a)
+    tree_set(cx.nodes, id * 5 + 1, b)
+    tree_set(cx.nodes, id * 5 + 2, c)
+    return id
+}
+
+// Where the source text of an expression starts: for a + b that is at a
+export fn tree_start: i32(cx: CheckCtx, id: i32) {
+    let kind: str = tree_kind(cx, id)
+    if kind == "binary" || kind == "member" || kind == "method" || kind == "index" || kind == "range" || kind == "isok" || kind == "or" || kind == "ternary" || kind == "assign" || kind == "expr" {
+        return tree_start(cx, tree_a(cx, id))
+    }
+    return tree_pos(cx, id)
+}
