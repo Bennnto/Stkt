@@ -6312,7 +6312,7 @@ int main(int argc, char** argv) {
         stkt_exit(0);
     }
     printf("%s\n", STKT_STR("========================================"));
-    printf("%s\n", STKT_STR("=== Stkt Self-Hosted Compiler (v1.1) ==="));
+    printf("%s\n", STKT_STR("=== Stkt Self-Hosted Compiler (v1.2) ==="));
     printf("%s\n", STKT_STR("========================================"));
     bool needs_file = (bool)((bool)STKT_EQ(count, 2) && ((bool)((bool)((bool)STKT_EQ(STKT_ITEM(args, 1, 39), "run") || (bool)STKT_EQ(STKT_ITEM(args, 1, 39), "build")) || (bool)STKT_EQ(STKT_ITEM(args, 1, 39), "check"))));
     if ((bool)((bool)((bool)((bool)(count <= 1) || needs_file) || (bool)STKT_EQ(STKT_ITEM(args, 1, 40), "-h")) || (bool)STKT_EQ(STKT_ITEM(args, 1, 40), "--help"))) {

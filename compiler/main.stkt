@@ -33,7 +33,7 @@ if count == 3 && args[1] == "check" {
 }
 
 onscreen "========================================"
-onscreen "=== Stkt Self-Hosted Compiler (v1.1) ==="
+onscreen "=== Stkt Self-Hosted Compiler (v1.2) ==="
 onscreen "========================================"
 
 let needs_file: bool = count == 2 && (args[1] == "run" || args[1] == "build" || args[1] == "check")
